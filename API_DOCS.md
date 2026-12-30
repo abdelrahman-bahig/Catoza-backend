@@ -61,7 +61,7 @@ Authorization: Bearer <accessToken>
 - Refresh tokens are long-lived (30 days) and rotated upon each refresh call. Each one works exactly once.
 
 ### 2.2 Household Roles & Scopes
-- **Public:** No token required (`/auth/register`, `/auth/login`, `/auth/google`, `/auth/refresh`, `/health`).
+- **Public:** No token required (`/auth/register`, `/auth/login`, `/auth/google`, `/auth/refresh`, `/health`, `/app/latest`).
 - **Authenticated:** Valid JWT required.
 - **Household Member:** Authenticated user must have an active membership in the target household (`memberships.status != 'left'`). Routes that take an entity id (such as `/expenses/:id`) return `404` to anyone outside its household.
 - **Household Admin:** Authenticated member must possess `role: "admin"` in the target household.
@@ -144,6 +144,27 @@ Checks one service, for example `/health/storage`. Returns `503` when that servi
 ```json
 { "service": "storage", "status": "ok", "latencyMs": 95 }
 ```
+
+---
+
+### `GET /api/v1/app/latest`
+The newest Android version, for the app's updater.
+
+- **Auth Required:** None
+- **Response `200 OK`:**
+```json
+{
+  "version": "2.7",
+  "versionCode": 9,
+  "minVersionCode": 1,
+  "url": "/app/catoza-2.7.apk",
+  "bytes": 5215499,
+  "sha256": "2dccd2b5..."
+}
+```
+- An update is available when `versionCode` is higher than the installed one, and required when the installed one is lower than `minVersionCode`.
+- `url` is relative to the server. Check the download's size and SHA-256 before installing it.
+- Only the newest APK is kept. If the download returns `404`, a newer version has just replaced it, so ask again.
 
 ---
 
@@ -414,7 +435,9 @@ Says which household an invite code belongs to, without joining. Takes the same 
 The public landing page, in English or Arabic. It follows the browser's language, and `?lang=en` or `?lang=ar` overrides that.
 
 ### `GET /download`
-Redirects to the newest Android APK. To publish a new one, build the release in the Android project, then run `npm run release:apk -- <android project>/app/build/outputs/apk/release` here. It copies the APK to `public/app` and updates `src/release.ts`; commit both and deploy.
+Redirects to the newest Android APK. To publish a new one, build the release in the Android project, then run `npm run release:apk -- <android project>/app/build/outputs/apk/release` here. It copies the APK to `public/app` and updates `src/release.ts`; commit both and deploy. The new `versionCode` and `versionName` must differ from the published ones, and `versionCode` must be higher.
+
+To make older versions update before they can be used, add `--min <versionCode>`. Without a folder, `npm run release:apk -- --min 9` only changes that requirement.
 
 ---
 

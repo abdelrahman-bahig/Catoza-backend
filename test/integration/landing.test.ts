@@ -36,4 +36,16 @@ describeApi("landing page", () => {
     expect(apk.length).toBe(release.bytes);
     expect(crypto.createHash("sha256").update(apk).digest("hex")).toBe(release.sha256);
   });
+
+  it("tells the app about the same APK, without signing in", async () => {
+    const { status, body, headers } = await api("GET", "/app/latest");
+    expect(status).toBe(200);
+    expect(body).toEqual({
+      version: release.version, versionCode: release.versionCode, minVersionCode: release.minVersionCode,
+      url: release.file, bytes: release.bytes, sha256: release.sha256,
+    });
+    expect(headers.get("cache-control")).toBe("no-store"); // a stale answer would hide an update
+    expect(body.minVersionCode).toBeLessThanOrEqual(body.versionCode);
+    expect((await page(body.url.slice(1))).status).toBe(200);
+  });
 });

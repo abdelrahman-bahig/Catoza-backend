@@ -2,6 +2,7 @@ import express from "express";
 import cors from "cors";
 import path from "path";
 import { errorHandler, ApiError } from "./errors.js";
+import { appRouter } from "./routes/app.routes.js";
 import { authRouter } from "./routes/auth.routes.js";
 import { householdRouter } from "./routes/household.routes.js";
 import { expenseRouter } from "./routes/expense.routes.js";
@@ -46,6 +47,7 @@ const v1Router = express.Router();
 
 // These handle their own access, so they come before the sign-in requirement.
 v1Router.use("/health", healthRouter);
+v1Router.use("/app", appRouter);
 v1Router.use("/auth", authRouter);
 v1Router.use("/uploads", uploadRouter);
 v1Router.use("/internal", internalRouter);
