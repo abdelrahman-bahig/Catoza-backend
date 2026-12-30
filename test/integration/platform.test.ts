@@ -170,7 +170,7 @@ describeApi("push notifications", () => {
       sent.push(token);
       return new Response("{}", { status: token === tokens.dead ? 404 : 200 });
     });
-    await sendToUsers([first.id, second.id], { title: "t", body: "b", data: {} });
+    await sendToUsers([first.id, second.id], { write: () => ({ title: "t", body: "b" }), data: {} });
     expect(sent.sort()).toEqual([tokens.dead, tokens.live].sort());
     const left = await query("SELECT fcm_token FROM devices WHERE user_id = $1", [second.id]);
     expect(left).toEqual([{ fcm_token: tokens.live }]);

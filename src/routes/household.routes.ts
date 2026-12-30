@@ -6,6 +6,7 @@ import { rateLimit } from "../middleware/rate-limit.js";
 import { validate } from "../middleware/validate.js";
 import * as schemas from "../schemas.js";
 import { HouseholdService } from "../services/household.service.js";
+import { Notifications } from "../services/notification.service.js";
 
 export const householdRouter = Router();
 uuidParams(householdRouter, "id");
@@ -30,15 +31,24 @@ householdRouter.post(
   "/join",
   joinLimit,
   validate({ body: joinSchema }),
-  handle(async (req, res) =>
-    res.json(await HouseholdService.joinByInviteCode(req.user!.id, req.body.inviteCode))
-  )
+  handle(async (req, res) => {
+    const joined = await HouseholdService.joinByInviteCode(req.user!.id, req.body.inviteCode);
+    Notifications.memberJoined(joined.household, req.user!.id);
+    res.json(joined);
+  })
 );
 
 householdRouter.get(
   "/:id/members",
   requireHouseholdMember("id"),
   handle(async (req, res) => res.json(await HouseholdService.listMembers(req.params.id as string)))
+);
+
+householdRouter.patch(
+  "/:id",
+  requireHouseholdMember("id"),
+  validate({ body: schemas.updateHousehold }),
+  handle(async (req, res) => res.json(await HouseholdService.updateHousehold(req.params.id as string, req.body)))
 );
 
 householdRouter.post(

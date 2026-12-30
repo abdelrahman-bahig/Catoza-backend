@@ -159,7 +159,8 @@ Creates a new user profile and returns access and refresh tokens.
   "displayName": "Ahmed Bahig",
   "avatarUrl": "https://example.com/avatar.png",
   "instapayLink": "https://ipn.eg/S/ahmed_bahig",
-  "instapayUsername": "ahmed_bahig"
+  "instapayUsername": "ahmed_bahig",
+  "vodafoneNumber": "01012345678"
 }
 ```
 - **Response `201 Created`:**
@@ -172,6 +173,7 @@ Creates a new user profile and returns access and refresh tokens.
     "avatarUrl": "https://example.com/avatar.png",
     "instapayLink": "https://ipn.eg/S/ahmed_bahig",
     "instapayUsername": "ahmed_bahig",
+    "vodafoneNumber": "01012345678",
     "createdAt": "2026-10-29T21:00:00.000Z"
   },
   "tokens": {
@@ -270,6 +272,7 @@ Retrieves the profile of the currently authenticated user.
   "avatarUrl": "https://example.com/avatar.png",
   "instapayLink": "https://ipn.eg/S/ahmed_bahig",
   "instapayUsername": "ahmed_bahig",
+  "vodafoneNumber": "01012345678",
   "createdAt": "2026-10-29T21:00:00.000Z"
 }
 ```
@@ -277,7 +280,7 @@ Retrieves the profile of the currently authenticated user.
 ---
 
 ### `PATCH /api/v1/auth/me`
-Updates user profile settings, including avatar URL and Egyptian InstaPay payment link / username.
+Updates user profile settings, including avatar URL and Egyptian InstaPay link / username and Vodafone Cash number. Other members of the household can see the payment details.
 
 - **Auth Required:** Bearer Token
 - **Body:**
@@ -286,7 +289,8 @@ Updates user profile settings, including avatar URL and Egyptian InstaPay paymen
   "displayName": "Ahmed Bahig",
   "avatarUrl": "https://blob.vercel-storage.com/avatars/user_1.jpg",
   "instapayLink": "https://ipn.eg/S/ahmed_bahig",
-  "instapayUsername": "ahmed_bahig"
+  "instapayUsername": "ahmed_bahig",
+  "vodafoneNumber": "01012345678"
 }
 ```
 - **Response `200 OK`:** Updated user profile object.
@@ -415,6 +419,24 @@ Lists all members in the household.
   }
 ]
 ```
+
+---
+
+### `PATCH /api/v1/households/:id`
+Changes the details everyone in the flat shares. Send only what changes; an empty string or `null` clears a detail.
+
+- **Auth Required:** Bearer Token (Household Member)
+- **Body:**
+```json
+{
+  "address": "12 Taha Hussein St, Zamalek",
+  "wifiName": "Flat 5",
+  "wifiPassword": "secret",
+  "doormanName": "Hassan",
+  "doormanPhone": "01012345678"
+}
+```
+- **Response `200 OK`:** The household, with these fields. They are also in `/households/my` and sync.
 
 ---
 
@@ -629,7 +651,8 @@ Calculates real-time net balances for all household members from active expenses
       "toUserName": "Ahmed",
       "amountMinor": "32500",
       "toInstapayLink": null,
-      "toInstapayUsername": null
+      "toInstapayUsername": null,
+      "toVodafoneNumber": null
     }
   ]
 }
@@ -666,9 +689,11 @@ Initiates a settlement payment.
   "fromUser": "87c7bb92-05f3-421b-871c-3e2849b38d99",
   "toUser": "e4b6c93d-422f-45b7-a3aa-173822d36391",
   "amountMinor": 32500,
-  "currency": "EGP"
+  "currency": "EGP",
+  "method": "instapay"
 }
 ```
+- `method` is optional and says how it was paid.
 - **Response `201 Created`:** Created settlement with status `"pending"`.
 
 ---
@@ -678,6 +703,13 @@ Lists all settlements for the household.
 
 - **Auth Required:** Bearer Token (Household Member)
 - **Response `200 OK`:** Array of settlement objects.
+
+---
+
+### `PATCH /api/v1/settlements/:id`
+Sets how a payment was made, for example `{ "method": "vodafone" }`. Only the person who recorded it can.
+
+- **Response `200 OK`:** Updated settlement.
 
 ---
 
@@ -982,10 +1014,12 @@ Registers or refreshes a Firebase Cloud Messaging (FCM) token for push notificat
 ```json
 {
   "fcmToken": "fcm_token_string_here_min_10_chars",
-  "platform": "android"
+  "platform": "android",
+  "language": "ar"
 }
 ```
 - Supported `platform` values: `"android"`, `"ios"`, `"web"`.
+- `language` is what notifications on this phone are written in: `"en"` or `"ar"`. When it is missing, a new phone gets English and a known one keeps its language. Register again when the person changes it.
 - **Response `201 Created` or `200 OK`:**
 ```json
 {
@@ -1012,8 +1046,10 @@ Nobody is notified about their own actions, and repeating a request that changes
 | Note addressed to someone | That person. The text is not included. |
 | Chore assigned | The assignee, with the due date |
 | Chore due today | The assignee, from the daily job |
+| Poll created | Everyone else in the household |
+| Someone joined, or came back | Everyone else in the household. `id` is the new member's user id. |
 
-Except for disputes, expense notifications skip people who have left the household. `data` always holds `type` (`expense`, `settlement`, `note` or `chore_assignment`), `id` and `householdId`.
+Except for disputes, expense notifications skip people who have left the household. `data` always holds `type` (`expense`, `settlement`, `note`, `chore_assignment`, `poll` or `member`), `id` and `householdId`.
 
 ---
 

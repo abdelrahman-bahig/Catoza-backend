@@ -62,7 +62,15 @@ export const updateExpense = z.object({
   baseVersion: z.number().int().positive(),
 });
 
-export const createSettlement = z.object({ fromUser: id, toUser: id, amountMinor, currency });
+const paymentMethod = z.string().trim().min(1).max(30);
+export const createSettlement = z.object({
+  fromUser: id,
+  toUser: id,
+  amountMinor,
+  currency,
+  method: paymentMethod.nullish(),
+});
+export const updateSettlement = z.object({ method: paymentMethod });
 
 export const createNote = z.object({
   title: z.string().max(100).nullish(),
@@ -150,6 +158,25 @@ export const createHousehold = z.object({
   timezone: z.string().refine(isTimeZone, "Unknown time zone").optional(),
 });
 
+/** An empty value clears a detail. */
+const flatDetail = z
+  .string()
+  .trim()
+  .max(500)
+  .transform((v) => v || null)
+  .nullable()
+  .optional();
+
+export const updateHousehold = z
+  .object({
+    address: flatDetail,
+    wifiName: flatDetail,
+    wifiPassword: flatDetail,
+    doormanName: flatDetail,
+    doormanPhone: flatDetail,
+  })
+  .refine((v) => Object.values(v).some((d) => d !== undefined), "Provide at least one detail");
+
 export const updateMembership = z
   .object({
     role: z.enum(["admin", "member"]).optional(),
@@ -160,6 +187,7 @@ export const updateMembership = z
 const email = z.string().trim().toLowerCase().pipe(z.email().max(254));
 const instapayLink = z.string().max(255);
 const instapayUsername = z.string().max(100);
+const vodafoneNumber = z.string().trim().max(20);
 
 export const register = z.object({
   email,
@@ -168,6 +196,7 @@ export const register = z.object({
   avatarUrl: url.optional(),
   instapayLink: instapayLink.optional(),
   instapayUsername: instapayUsername.optional(),
+  vodafoneNumber: vodafoneNumber.optional(),
   deviceName: z.string().max(100).optional(),
 });
 
@@ -176,6 +205,7 @@ export const updateProfile = z.object({
   avatarUrl: url.optional(),
   instapayLink: instapayLink.optional(),
   instapayUsername: instapayUsername.optional(),
+  vodafoneNumber: vodafoneNumber.optional(),
 });
 
 export const login = z.object({

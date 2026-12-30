@@ -131,11 +131,11 @@ householdLifeRouter.post(
   "/households/:householdId/polls",
   requireHouseholdMember(),
   validate({ body: schemas.createPoll }),
-  handle(async (req, res) =>
-    res
-      .status(201)
-      .json(await Life.createPoll({ ...req.body, householdId: household(req), createdBy: user(req) }))
-  )
+  handle(async (req, res) => {
+    const poll = await Life.createPoll({ ...req.body, householdId: household(req), createdBy: user(req) });
+    Notifications.pollCreated(poll, user(req));
+    res.status(201).json(poll);
+  })
 );
 householdLifeRouter.get(
   "/households/:householdId/polls",

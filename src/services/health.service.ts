@@ -32,6 +32,8 @@ const checks = {
     run: async () => {
       await db.execute(sql`SELECT txid FROM change_log LIMIT 0`);
       await db.execute(sql`SELECT 1 FROM sync_state, rate_limits, google_accounts LIMIT 0`);
+      await db.execute(sql`SELECT language FROM devices LIMIT 0`);
+      await db.execute(sql`SELECT u.vodafone_number, h.wifi_name, s.method FROM users u, households h, settlements s LIMIT 0`);
       return true;
     },
   },

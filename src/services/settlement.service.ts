@@ -1,4 +1,4 @@
-import { and, desc, eq, or } from "drizzle-orm";
+import { and, desc, eq, or, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import { db, inTx, settlements, Tx, users } from "../db/index.js";
 import { ApiError } from "../errors.js";
@@ -60,6 +60,7 @@ export class SettlementService {
       toUser: string;
       amountMinor: bigint;
       currency?: string | null;
+      method?: string | null;
       createdBy: string;
     },
     outerTx?: Tx
@@ -97,6 +98,20 @@ export class SettlementService {
     });
   }
 
+  /** Says how a payment was made. It doesn't affect any balance, so it can be set at any time. */
+  static async setMethod(settlementId: string, actorId: string, method: string) {
+    return db.transaction(async (tx) => {
+      const [updated] = await tx
+        .update(settlements)
+        .set({ method, version: sql`${settlements.version} + 1`, updatedAt: new Date() })
+        .where(and(eq(settlements.id, settlementId), eq(settlements.createdBy, actorId)))
+        .returning();
+      if (!updated) throw ApiError.notFound("Settlement not found");
+      await recordChange(tx, "settlement", updated);
+      return updated;
+    });
+  }
+
   static confirmSettlement(settlementId: string, actorId: string, tx?: Tx) {
     return decide(settlementId, actorId, "confirmed", tx);
   }
@@ -114,6 +129,7 @@ export class SettlementService {
         amountMinor: settlements.amountMinor,
         currency: settlements.currency,
         status: settlements.status,
+        method: settlements.method,
         createdAt: settlements.createdAt,
         confirmedAt: settlements.confirmedAt,
         version: settlements.version,

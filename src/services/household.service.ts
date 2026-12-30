@@ -1,8 +1,10 @@
 import crypto from "crypto";
 import { and, eq, getTableColumns, ne, sql } from "drizzle-orm";
+import { z } from "zod";
 import { db, households, memberships, Tx, users } from "../db/index.js";
 import { ApiError } from "../errors.js";
 import { recordChange } from "../lib/access.js";
+import { updateHousehold } from "../schemas.js";
 
 const INVITE_DAYS = 14;
 // No I, L, O or U, which are easy to misread. 8 characters give 40 bits.
@@ -117,6 +119,19 @@ export class HouseholdService {
     });
   }
 
+  /** Changes details every member can see and edit, such as the Wi-Fi password. */
+  static async updateHousehold(householdId: string, data: z.output<typeof updateHousehold>) {
+    return db.transaction(async (tx) => {
+      const [household] = await tx
+        .update(households)
+        .set({ ...data, version: sql`${households.version} + 1`, updatedAt: new Date() })
+        .where(eq(households.id, householdId))
+        .returning(householdColumns);
+      await recordChange(tx, "household", { ...household, householdId });
+      return household;
+    });
+  }
+
   static async generateNewInviteCode(householdId: string) {
     const invite = newInvite();
     await db
@@ -139,6 +154,7 @@ export class HouseholdService {
         avatarUrl: users.avatarUrl,
         instapayLink: users.instapayLink,
         instapayUsername: users.instapayUsername,
+        vodafoneNumber: users.vodafoneNumber,
       })
       .from(memberships)
       .innerJoin(users, eq(memberships.userId, users.id))

@@ -1,7 +1,7 @@
 import crypto from "crypto";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import { HouseholdLifeService } from "../../src/services/household-life.service.js";
-import { api, capturePushes, describeApi, Household, newExpense, newHousehold, newUser, User } from "./helpers.js";
+import { api, capturePushes, describeApi, Household, newExpense, newHousehold, newUser, query, User } from "./helpers.js";
 
 describeApi("who is notified", () => {
   let h: Household;
@@ -163,5 +163,45 @@ describeApi("who is notified", () => {
 
     const done = () => api("PATCH", `/chores/assignments/${turn.id}`, h.bob.token, { status: "completed" });
     expect((await during(done))[0]).toMatch(/^carol: Your next chore \| Bins, due /);
+  });
+
+  it("tells the flat about a new poll and a new member", async () => {
+    const poll = { question: "Pizza?", options: ["yes", "no"] };
+    expect(await during(post(h.bob, `/households/${h.id}/polls`, poll))).toEqual([
+      "alice: New poll | bob asks: Pizza?",
+      "carol: New poll | bob asks: Pizza?",
+    ]);
+    expect(pushes.data()[0]).toMatchObject({ type: "poll", householdId: h.id });
+
+    const dave = await newUser("dave");
+    const join = () => api("POST", "/households/join", dave.token, { inviteCode: h.inviteCode });
+    expect(await during(join)).toEqual(
+      ["alice", "bob", "carol"].map((name) => `${name}: New flatmate | dave joined Flat`)
+    );
+    expect(pushes.data()[0]).toEqual({ type: "member", id: dave.id, householdId: h.id });
+    expect(await during(join)).toEqual([]); // already a member
+  });
+
+  it("writes to each phone in its own language, and keeps it until the phone says otherwise", async () => {
+    pushes.stop();
+    pushes = await capturePushes({ alice: h.alice, bob: h.bob, carol }, { bob: "ar", carol: "en" });
+    expect(await during(() => newExpense(h))).toEqual([
+      "bob: مصروف جديد | Groceries، 10.01 ج.م. التسجيل من alice",
+    ]);
+    const chore = { title: "Bins", rotationUserIds: [h.bob.id], firstDueOn: "2098-05-05T10:00:00Z" };
+    expect(await during(post(h.alice, `/households/${h.id}/chores`, chore))).toEqual([
+      "bob: مهمتك الجاية | Bins، المعاد الاثنين، 5 مايو",
+    ]);
+
+    const fcmToken = `phone-${crypto.randomUUID()}`;
+    const register = (extra: object) => api("POST", "/devices", h.alice.token, { fcmToken, ...extra });
+    const stored = async () =>
+      (await query("SELECT language FROM devices WHERE fcm_token = $1", [fcmToken]))[0].language;
+    await register({}); // an app from before languages
+    expect(await stored()).toBe("en");
+    await register({ language: "ar" });
+    await register({});
+    expect(await stored()).toBe("ar");
+    expect((await register({ language: "fr" })).status).toBe(400);
   });
 });

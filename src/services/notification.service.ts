@@ -14,6 +14,7 @@ import {
 } from "../db/index.js";
 import { formatMoney, safeTimeZone } from "../domain/index.js";
 import { errorFields, log } from "../lib/log.js";
+import { Language, Writer, writerFor } from "./notification-texts.js";
 
 interface ServiceAccount {
   project_id: string;
@@ -21,9 +22,11 @@ interface ServiceAccount {
   private_key: string;
 }
 
+type Write = (writer: Writer) => { title: string; body: string };
+
 interface Message {
-  title: string;
-  body: string;
+  /** Called once for each language that the recipients' phones use. */
+  write: Write;
   /** Lets the app open the right screen. FCM only accepts string values. */
   data: Record<string, string>;
 }
@@ -79,14 +82,19 @@ export async function checkPush(): Promise<boolean> {
   return true;
 }
 
-async function sendToDevice(account: ServiceAccount, bearer: string, token: string, message: Message) {
+async function sendToDevice(
+  account: ServiceAccount,
+  bearer: string,
+  { token, language }: { token: string; language: string },
+  message: Message
+) {
   const res = await fetch(`https://fcm.googleapis.com/v1/projects/${account.project_id}/messages:send`, {
     method: "POST",
     headers: { authorization: `Bearer ${bearer}`, "content-type": "application/json" },
     body: JSON.stringify({
       message: {
         token,
-        notification: { title: message.title, body: message.body },
+        notification: message.write(writerFor(language)),
         data: message.data,
       },
     }),
@@ -102,16 +110,16 @@ export async function sendToUsers(userIds: string[], message: Message) {
   if (!account || userIds.length === 0) return;
 
   const targets = await db
-    .selectDistinct({ token: devices.fcmToken })
+    .selectDistinct({ token: devices.fcmToken, language: devices.language })
     .from(devices)
     .where(inArray(devices.userId, userIds));
   if (targets.length === 0) return;
 
   const bearer = await getAccessToken(account);
   await Promise.all(
-    targets.map(({ token }) =>
+    targets.map((target) =>
       // One phone failing must not stop the wait for the others.
-      sendToDevice(account, bearer, token, message).catch((err) =>
+      sendToDevice(account, bearer, target, message).catch((err) =>
         log("warn", "push notification failed", errorFields(err))
       )
     )
@@ -138,13 +146,28 @@ function notify(actorId: string | null, build: () => Promise<Outgoing[]>) {
   waitUntil(send().catch((err) => log("error", "push notification failed", errorFields(err))));
 }
 
-async function namesOf(...userIds: string[]): Promise<string[]> {
+async function namesOf(...userIds: string[]): Promise<(string | undefined)[]> {
   const rows = await db
     .select({ id: users.id, name: users.displayName })
     .from(users)
     .where(inArray(users.id, userIds));
   const names = new Map(rows.map((r) => [r.id, r.name]));
-  return userIds.map((id) => names.get(id) ?? "Someone");
+  return userIds.map((id) => names.get(id));
+}
+
+/** Everyone who lives in the household, or only those among `ids`. */
+async function membersOf(householdId: string, ids?: string[]): Promise<string[]> {
+  const present = await db
+    .select({ userId: memberships.userId })
+    .from(memberships)
+    .where(
+      and(
+        eq(memberships.householdId, householdId),
+        ids && inArray(memberships.userId, ids),
+        ne(memberships.status, "left")
+      )
+    );
+  return present.map((m) => m.userId);
 }
 
 /** Everyone an expense concerns who still lives there, since only they can open it. */
@@ -153,18 +176,12 @@ async function concernedBy(expense: Expense, alsoIds: string[] = []): Promise<st
     .select({ userId: expenseShares.userId })
     .from(expenseShares)
     .where(eq(expenseShares.expenseId, expense.id));
-  const ids = [expense.payerId, expense.createdBy, ...shares.map((s) => s.userId), ...alsoIds];
-  const present = await db
-    .select({ userId: memberships.userId })
-    .from(memberships)
-    .where(
-      and(
-        eq(memberships.householdId, expense.householdId),
-        inArray(memberships.userId, ids),
-        ne(memberships.status, "left")
-      )
-    );
-  return present.map((m) => m.userId);
+  return membersOf(expense.householdId, [
+    expense.payerId,
+    expense.createdBy,
+    ...shares.map((s) => s.userId),
+    ...alsoIds,
+  ]);
 }
 
 const about = (expense: Expense) => ({ type: "expense", id: expense.id, householdId: expense.householdId });
@@ -174,61 +191,39 @@ const amountOf = (item: { amountMinor: bigint; currency: string }) => formatMone
 function expenseNews(
   expense: Expense,
   actorId: string,
-  title: string,
-  body: (actor: string) => string,
+  text: "expenseCreated" | "expenseChanged" | "expenseCancelled" | "disputeResolved",
   alsoIds?: string[]
 ) {
   notify(actorId, async () => {
     const [to, [actor]] = await Promise.all([concernedBy(expense, alsoIds), namesOf(actorId)]);
-    return [{ to, title, body: body(actor), data: about(expense) }];
+    const write: Write = (w) => w.say[text](w.text(actor), w.text(expense.title), w.money(amountOf(expense)));
+    return [{ to, write, data: about(expense) }];
   });
 }
 
 /** Call these only after the change has been committed, and only when something really changed. */
 export const Notifications = {
   expenseCreated(expense: Expense, actorId: string) {
-    expenseNews(expense, actorId, "New expense", (actor) => `${actor} added ${expense.title}, ${amountOf(expense)}`);
+    expenseNews(expense, actorId, "expenseCreated");
   },
   /** `previousIds` are the people it concerned before, who may no longer be part of it. */
   expenseChanged(expense: Expense, actorId: string, previousIds: string[]) {
-    expenseNews(
-      expense,
-      actorId,
-      "Expense changed",
-      (actor) => `${actor} changed ${expense.title}, now ${amountOf(expense)}`,
-      previousIds
-    );
+    expenseNews(expense, actorId, "expenseChanged", previousIds);
   },
   expenseCancelled(expense: Expense, actorId: string) {
-    expenseNews(
-      expense,
-      actorId,
-      "Expense cancelled",
-      (actor) => `${actor} cancelled ${expense.title}, ${amountOf(expense)}`
-    );
+    expenseNews(expense, actorId, "expenseCancelled");
   },
   expenseDisputed(expense: Expense, actorId: string) {
     notify(actorId, async () => {
       const [actor] = await namesOf(actorId);
-      return [
-        {
-          to: [expense.payerId, expense.createdBy],
-          title: "Expense disputed",
-          body: `${actor} disputed ${expense.title}, ${amountOf(expense)}`,
-          data: about(expense),
-        },
-      ];
+      const write: Write = (w) =>
+        w.say.expenseDisputed(w.text(actor), w.text(expense.title), w.money(amountOf(expense)));
+      return [{ to: [expense.payerId, expense.createdBy], write, data: about(expense) }];
     });
   },
   /** `disputedBy` may not be part of the expense, but is waiting for this. */
   disputeResolved(expense: Expense, actorId: string, disputedBy: string | undefined) {
-    expenseNews(
-      expense,
-      actorId,
-      "Dispute resolved",
-      (actor) => `${actor} resolved the dispute about ${expense.title}, ${amountOf(expense)}`,
-      disputedBy ? [disputedBy] : []
-    );
+    expenseNews(expense, actorId, "disputeResolved", disputedBy ? [disputedBy] : []);
   },
   /** The comment itself stays out of the notification, which can show on a locked phone. */
   commentAdded(expense: Expense, actorId: string) {
@@ -241,21 +236,16 @@ export const Notifications = {
         concernedBy(expense, comments.map((c) => c.authorId)),
         namesOf(actorId),
       ]);
-      return [{ to, title: "New comment", body: `${actor} commented on ${expense.title}`, data: about(expense) }];
+      return [{ to, write: (w) => w.say.commentAdded(w.text(actor), w.text(expense.title)), data: about(expense) }];
     });
   },
   /** One message per bill, however many missed runs were caught up. Nobody entered it, so its payer is told too. */
   recurringAdded(added: Expense[]) {
     const latest = added.at(-1);
     if (!latest) return;
-    notify(null, async () => [
-      {
-        to: await concernedBy(latest),
-        title: "Recurring bill added",
-        body: `${latest.title}, ${added.length > 1 ? `${added.length} × ` : ""}${amountOf(latest)}`,
-        data: about(latest),
-      },
-    ]);
+    const write: Write = (w) =>
+      w.say.recurringAdded(w.text(latest.title), w.money(amountOf(latest)), added.length);
+    notify(null, async () => [{ to: await concernedBy(latest), write, data: about(latest) }]);
   },
   settlement(settlement: Settlement, actorId: string) {
     notify(actorId, async () => {
@@ -265,19 +255,23 @@ export const Notifications = {
       const data = { type: "settlement", id: settlement.id, householdId: settlement.householdId };
       if (status === "pending") {
         // Only the recipient can confirm it, so the payer is just told that it was recorded.
-        const paid = actorId === toUser ? "you paid them" : `you paid ${recipient}`;
         return [
-          { to: [toUser], title: "Payment to confirm", body: `${payer} paid you ${amount}`, data },
-          { to: [fromUser], title: "Payment recorded", body: `${actor} recorded that ${paid} ${amount}`, data },
+          { to: [toUser], write: (w) => w.say.paymentToConfirm(w.text(payer), w.money(amount)), data },
+          {
+            to: [fromUser],
+            write: (w) =>
+              w.say.paymentRecorded(w.text(actor), actorId === toUser ? null : w.text(recipient), w.money(amount)),
+            data,
+          },
         ];
       }
-      const [title, body] =
+      const text =
         status === "confirmed"
-          ? ["Payment confirmed", `${actor} confirmed your payment of ${amount}`]
+          ? "paymentConfirmed"
           : actorId === fromUser
-            ? ["Payment withdrawn", `${actor} withdrew the payment of ${amount}`]
-            : ["Payment rejected", `${actor} rejected your payment of ${amount}`];
-      return [{ to: [fromUser, toUser], title, body, data }];
+            ? "paymentWithdrawn"
+            : "paymentRejected";
+      return [{ to: [fromUser, toUser], write: (w) => w.say[text](w.text(actor), w.money(amount)), data }];
     });
   },
   /** Private, so it says who wrote it and nothing else. */
@@ -285,14 +279,8 @@ export const Notifications = {
     if (!note.recipientId) return;
     notify(actorId, async () => {
       const [actor] = await namesOf(actorId);
-      return [
-        {
-          to: [note.recipientId],
-          title: "New note for you",
-          body: `${actor} left you a note`,
-          data: { type: "note", id: note.id, householdId: note.householdId },
-        },
-      ];
+      const data = { type: "note", id: note.id, householdId: note.householdId };
+      return [{ to: [note.recipientId], write: (w) => w.say.noteReceived(w.text(actor)), data }];
     });
   },
   choreAssigned(turn: ChoreTurn, actorId: string) {
@@ -301,36 +289,46 @@ export const Notifications = {
         .select({ timezone: households.timezone })
         .from(households)
         .where(eq(households.id, turn.householdId));
-      const due = new Intl.DateTimeFormat("en-GB", {
-        timeZone: safeTimeZone(household?.timezone),
-        weekday: "short",
-        day: "numeric",
-        month: "short",
-      }).format(turn.dueOn);
-      const body = `${turn.choreTitle}, due ${due}`;
-      return [{ to: [turn.assigneeId], title: "Your next chore", body, data: choreData(turn) }];
+      const zone = safeTimeZone(household?.timezone);
+      const write: Write = (w) => w.say.choreAssigned(w.text(turn.choreTitle), w.day(turn.dueOn, zone));
+      return [{ to: [turn.assigneeId], write, data: choreData(turn) }];
     });
   },
   choreDue(turn: ChoreTurn) {
-    notify(null, async () => [
-      { to: [turn.assigneeId], title: "Your chore is due today", body: turn.choreTitle, data: choreData(turn) },
-    ]);
+    const write: Write = (w) => w.say.choreDue(w.text(turn.choreTitle));
+    notify(null, async () => [{ to: [turn.assigneeId], write, data: choreData(turn) }]);
+  },
+  pollCreated(poll: { id: string; householdId: string; question: string }, actorId: string) {
+    notify(actorId, async () => {
+      const [to, [actor]] = await Promise.all([membersOf(poll.householdId), namesOf(actorId)]);
+      const data = { type: "poll", id: poll.id, householdId: poll.householdId };
+      return [{ to, write: (w) => w.say.pollCreated(w.text(actor), w.text(poll.question)), data }];
+    });
+  },
+  /** Also for someone who left and came back. */
+  memberJoined(household: { id: string; name: string }, userId: string) {
+    notify(userId, async () => {
+      const [to, [member]] = await Promise.all([membersOf(household.id), namesOf(userId)]);
+      // The app's screen about a person is found by their user id.
+      const data = { type: "member", id: userId, householdId: household.id };
+      return [{ to, write: (w) => w.say.memberJoined(w.text(member), w.text(household.name)), data }];
+    });
   },
 };
 
 export class DeviceService {
   /** A phone belongs to whoever signed in last, so its previous user stops getting notifications there. */
-  static async register(userId: string, fcmToken: string, platform: string) {
+  static async register(userId: string, fcmToken: string, platform: string, language?: Language) {
     return db.transaction(async (tx) => {
       const owned = await tx.select().from(devices).where(eq(devices.fcmToken, fcmToken));
       const existing = owned.find((d) => d.userId === userId);
       const others = owned.filter((d) => d.id !== existing?.id).map((d) => d.id);
       if (others.length) await tx.delete(devices).where(inArray(devices.id, others));
       if (existing) {
-        await tx.update(devices).set({ lastSeenAt: new Date(), platform }).where(eq(devices.id, existing.id));
+        await tx.update(devices).set({ lastSeenAt: new Date(), platform, language }).where(eq(devices.id, existing.id));
         return { id: existing.id, created: false };
       }
-      const [device] = await tx.insert(devices).values({ userId, fcmToken, platform }).returning();
+      const [device] = await tx.insert(devices).values({ userId, fcmToken, platform, language }).returning();
       return { id: device.id, created: true };
     });
   }
