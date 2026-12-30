@@ -48,6 +48,16 @@ export const sessions = pgTable("sessions", {
   index("sessions_expires_idx").on(table.expiresAt),
 ]);
 
+// Google accounts linked to users. Separate from users, so sign-in with a password never depends on it.
+export const googleAccounts = pgTable("google_accounts", {
+  sub: text("sub").primaryKey(),
+  userId: uuid("user_id")
+    .notNull()
+    .unique()
+    .references(() => users.id, { onDelete: "cascade" }),
+  createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+});
+
 // 3. Devices (FCM push registration)
 export const devices = pgTable("devices", {
   id: uuid("id").primaryKey().defaultRandom(),

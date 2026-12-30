@@ -16,6 +16,7 @@ const env = {
   CORS_ORIGINS: "",
   RECEIPT_MAX_BYTES: "",
   FCM_SERVICE_ACCOUNT_JSON: "",
+  GOOGLE_CLIENT_ID: "test-client.apps.googleusercontent.com",
   R2_URL: "",
   R2_ENDPOINT: "",
   R2_BUCKET: "",

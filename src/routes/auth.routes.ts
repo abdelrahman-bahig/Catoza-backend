@@ -43,6 +43,17 @@ authRouter.post(
   handle(async (req, res) => res.json(await AuthService.login(req.body)))
 );
 
+/** Signs in, or creates the account the first time. */
+authRouter.post(
+  "/google",
+  loginLimit,
+  validate({ body: schemas.google }),
+  handle(async (req, res) => {
+    const { created, ...result } = await AuthService.google(req.body);
+    res.status(created ? 201 : 200).json(result);
+  })
+);
+
 authRouter.post(
   "/refresh",
   validate({ body: refreshSchema }),

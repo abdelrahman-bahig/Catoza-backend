@@ -59,7 +59,7 @@ Authorization: Bearer <accessToken>
 - Refresh tokens are long-lived (30 days) and rotated upon each refresh call. Each one works exactly once.
 
 ### 2.2 Household Roles & Scopes
-- **Public:** No token required (`/auth/register`, `/auth/login`, `/auth/refresh`, `/health`).
+- **Public:** No token required (`/auth/register`, `/auth/login`, `/auth/google`, `/auth/refresh`, `/health`).
 - **Authenticated:** Valid JWT required.
 - **Household Member:** Authenticated user must have an active membership in the target household (`memberships.status != 'left'`). Routes that take an entity id (such as `/expenses/:id`) return `404` to anyone outside its household.
 - **Household Admin:** Authenticated member must possess `role: "admin"` in the target household.
@@ -196,6 +196,24 @@ Authenticates with email and password.
 }
 ```
 - **Response `200 OK`:** Same payload as register (`user` and `tokens`).
+
+---
+
+### `POST /api/v1/auth/google`
+Signs in with a Google ID token, and creates the account the first time.
+
+- **Auth Required:** None
+- **Body:**
+```json
+{
+  "idToken": "eyJhbGciOiJSUzI1NiIs...",
+  "deviceName": "Ahmed's Pixel"
+}
+```
+- **Response `200 OK`** (or `201 Created` for a new account): Same payload as register (`user` and `tokens`).
+- **Errors:** `401 INVALID_GOOGLE_TOKEN`, `409 GOOGLE_ACCOUNT_MISMATCH`, `503 GOOGLE_NOT_CONFIGURED`.
+- The server needs `GOOGLE_CLIENT_ID`, the web client id that the app requests its token for.
+- The first time someone uses Google with an email that already has a password account, that account is linked to Google, its password stops working and its other devices are signed out. Registration doesn't verify email addresses, so this keeps out anyone who registered someone else's.
 
 ---
 

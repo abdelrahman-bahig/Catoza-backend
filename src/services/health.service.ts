@@ -31,7 +31,7 @@ const checks = {
     cacheMs: 0,
     run: async () => {
       await db.execute(sql`SELECT txid FROM change_log LIMIT 0`);
-      await db.execute(sql`SELECT 1 FROM sync_state, rate_limits LIMIT 0`);
+      await db.execute(sql`SELECT 1 FROM sync_state, rate_limits, google_accounts LIMIT 0`);
       return true;
     },
   },

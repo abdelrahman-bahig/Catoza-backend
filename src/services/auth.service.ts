@@ -1,10 +1,11 @@
 import bcrypt from "bcryptjs";
 import crypto from "crypto";
 import jwt from "jsonwebtoken";
-import { db, users, sessions } from "../db/index.js";
+import { db, devices, googleAccounts, sessions, users } from "../db/index.js";
 import { eq, and, gt, isNull } from "drizzle-orm";
 import { durationEnv, requireEnv } from "../config.js";
 import { ApiError } from "../errors.js";
+import { verifyGoogleToken } from "../lib/google.js";
 
 const JWT_SECRET = requireEnv("JWT_SECRET");
 const JWT_REFRESH_SECRET = requireEnv("JWT_REFRESH_SECRET");
@@ -64,6 +65,62 @@ export class AuthService {
 
     const { passwordHash: _hash, ...user } = row;
     return { user, tokens: await this.generateTokens(user.id, user.email, data.deviceName) };
+  }
+
+  static async google(data: { idToken: string; deviceName?: string }) {
+    const google = await verifyGoogleToken(data.idToken);
+
+    const { created, user } = await db.transaction(async (tx) => {
+      const linked = () =>
+        tx
+          .select(profileColumns)
+          .from(googleAccounts)
+          .innerJoin(users, eq(users.id, googleAccounts.userId))
+          .where(eq(googleAccounts.sub, google.sub));
+      const [known] = await linked();
+      if (known) return { created: false, user: known };
+
+      // Nobody knows this password, so the account can only be opened with Google.
+      const passwordHash = await bcrypt.hash(crypto.randomBytes(32).toString("hex"), 10);
+      const [added] = await tx
+        .insert(users)
+        .values({
+          email: google.email,
+          displayName: (google.name?.trim() || google.email.split("@")[0]).slice(0, 100),
+          avatarUrl: google.picture,
+          passwordHash,
+        })
+        .onConflictDoNothing({ target: users.email })
+        .returning(profileColumns);
+      if (added) {
+        await tx.insert(googleAccounts).values({ sub: google.sub, userId: added.id });
+        return { created: true, user: added };
+      }
+
+      const [existing] = await tx.select(profileColumns).from(users).where(eq(users.email, google.email)).for("update");
+      const [link] = await tx
+        .insert(googleAccounts)
+        .values({ sub: google.sub, userId: existing.id })
+        .onConflictDoNothing()
+        .returning();
+      if (!link) {
+        const [mine] = await linked(); // two first sign-ins at the same moment
+        if (mine) return { created: false, user: mine };
+        throw ApiError.conflict("This email belongs to another Google account", "GOOGLE_ACCOUNT_MISMATCH");
+      }
+
+      // Registration never checked who owns the address, and Google just did. Whoever set the password
+      // may be someone else, so it stops working and every other phone is signed out.
+      await tx.update(users).set({ passwordHash, updatedAt: new Date() }).where(eq(users.id, existing.id));
+      await tx
+        .update(sessions)
+        .set({ revokedAt: new Date() })
+        .where(and(eq(sessions.userId, existing.id), isNull(sessions.revokedAt)));
+      await tx.delete(devices).where(eq(devices.userId, existing.id));
+      return { created: false, user: existing };
+    });
+
+    return { created, user, tokens: await this.generateTokens(user.id, user.email, data.deviceName) };
   }
 
   static async refresh(refreshToken: string) {
