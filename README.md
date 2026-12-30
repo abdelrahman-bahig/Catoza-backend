@@ -61,6 +61,7 @@ The schema defines 24 tables in `src/db/schema.ts`:
 |---|---|---|---|
 | **Health** | `GET` | `/health` | Status of every service, minimum app version |
 | | `GET` | `/health/:service` | One service: `database`, `schema`, `storage` or `push` |
+| **App** | `GET` | `/app/latest` | Newest Android version, for the app's updater |
 | **Auth** | `POST` | `/auth/register` | Register new user with password hash |
 | | `POST` | `/auth/login` | Login, issue JWT access + rotating refresh token |
 | | `POST` | `/auth/refresh` | Rotate refresh token, issue new tokens |
