@@ -982,10 +982,12 @@ Registers or refreshes a Firebase Cloud Messaging (FCM) token for push notificat
 ```json
 {
   "fcmToken": "fcm_token_string_here_min_10_chars",
-  "platform": "android"
+  "platform": "android",
+  "language": "ar"
 }
 ```
 - Supported `platform` values: `"android"`, `"ios"`, `"web"`.
+- `language` is what notifications on this phone are written in: `"en"` or `"ar"`. When it is missing, a new phone gets English and a known one keeps its language. Register again when the person changes it.
 - **Response `201 Created` or `200 OK`:**
 ```json
 {
@@ -1012,8 +1014,10 @@ Nobody is notified about their own actions, and repeating a request that changes
 | Note addressed to someone | That person. The text is not included. |
 | Chore assigned | The assignee, with the due date |
 | Chore due today | The assignee, from the daily job |
+| Poll created | Everyone else in the household |
+| Someone joined, or came back | Everyone else in the household. `id` is the new member's user id. |
 
-Except for disputes, expense notifications skip people who have left the household. `data` always holds `type` (`expense`, `settlement`, `note` or `chore_assignment`), `id` and `householdId`.
+Except for disputes, expense notifications skip people who have left the household. `data` always holds `type` (`expense`, `settlement`, `note`, `chore_assignment`, `poll` or `member`), `id` and `householdId`.
 
 ---
 

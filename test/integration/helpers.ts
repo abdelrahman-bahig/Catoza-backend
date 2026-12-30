@@ -109,12 +109,12 @@ export const PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk
  * Stands in for Firebase until `stop` is called. `during` runs something and returns the
  * notifications it caused as "name: title | body", sorted, with their data in `data`.
  */
-export async function capturePushes(people: Record<string, User>) {
+export async function capturePushes(people: Record<string, User>, languages: Record<string, string> = {}) {
   const names = new Map<string, string>();
   for (const [name, user] of Object.entries(people)) {
     const fcmToken = `phone-${crypto.randomUUID()}`;
     names.set(fcmToken, name);
-    await api("POST", "/devices", user.token, { fcmToken });
+    await api("POST", "/devices", user.token, { fcmToken, language: languages[name] });
   }
   const { privateKey } = crypto.generateKeyPairSync("rsa", { modulusLength: 2048 });
   process.env.FCM_SERVICE_ACCOUNT_JSON = JSON.stringify({
@@ -127,7 +127,7 @@ export async function capturePushes(people: Record<string, User>) {
     if (url.startsWith("https://oauth2.")) return Response.json({ access_token: "t", expires_in: 3600 });
     if (!url.startsWith("https://fcm.")) return real(url, init);
     const { token, notification, data } = JSON.parse(init.body as string).message;
-    if (names.has(token)) seen.push({ text: `${names.get(token)}: ${notification.title} | ${notification.body}`, data });
+    if (names.has(token)) seen.push({ text: `${names.get(token)}: ${notification.title} | ${notification.body}`.replace(/[\u2068\u2069]/g, ""), data });
     return new Response("{}");
   });
 

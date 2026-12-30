@@ -66,6 +66,7 @@ export const devices = pgTable("devices", {
     .references(() => users.id, { onDelete: "cascade" }),
   fcmToken: text("fcm_token").notNull(),
   platform: text("platform").notNull().default("android"),
+  language: text("language").notNull().default("en"), // of the notifications: 'en' | 'ar'
   lastSeenAt: timestamp("last_seen_at", { withTimezone: true }).defaultNow().notNull(),
 }, (table) => [
   index("devices_user_idx").on(table.userId),
