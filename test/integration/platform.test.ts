@@ -5,6 +5,9 @@ import path from "path";
 import { execFileSync } from "child_process";
 import pg from "pg";
 import { afterEach, expect, it, vi } from "vitest";
+import { pool } from "../../src/db/index.js";
+import { HealthService } from "../../src/services/health.service.js";
+import { UploadService } from "../../src/services/upload.service.js";
 import { sendToUsers } from "../../src/services/notification.service.js";
 import { api, describeApi, newExpense, newHousehold, newUser, PNG, query } from "./helpers.js";
 
@@ -55,6 +58,57 @@ describeApi("requests", () => {
     expect((await api("PATCH", "/auth/me", user.token, { displayName: "x".repeat(1_100_000) })).status).toBe(413);
     expect((await api("PATCH", "/auth/me", user.token, [])).status).toBe(400);
     expect((await api("GET", "/health")).body.status).toBe("healthy");
+  });
+});
+
+describeApi("health", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    process.env.FCM_SERVICE_ACCOUNT_JSON = "";
+    HealthService.clearCache();
+  });
+
+  it("reports each service, together and alone", async () => {
+    const all = await api("GET", "/health");
+    expect(all.status).toBe(200);
+    expect(all.body).toMatchObject({
+      status: "healthy",
+      database: { status: "ok" },
+      services: {
+        database: { status: "ok" },
+        schema: { status: "ok" },
+        storage: { status: "not_configured" },
+        push: { status: "not_configured" },
+      },
+    });
+    expect((await api("GET", "/health/database")).body).toMatchObject({ service: "database", status: "ok" });
+    expect((await api("GET", "/health/nothing")).status).toBe(404);
+  });
+
+  it("stays up when an optional service fails, without exposing why, and caches the result", async () => {
+    const send = vi.fn().mockRejectedValue(new Error("secret-bucket denied"));
+    vi.spyOn(UploadService, "getS3Client").mockReturnValue({ send } as never);
+    process.env.FCM_SERVICE_ACCOUNT_JSON = "not json";
+    const all = await api("GET", "/health");
+    expect(all.status).toBe(200);
+    expect(all.body).toMatchObject({
+      status: "degraded",
+      services: { database: { status: "ok" }, storage: { status: "error" }, push: { status: "error" } },
+    });
+    expect(JSON.stringify(all.body)).not.toContain("secret-bucket");
+    expect((await api("GET", "/health/storage")).status).toBe(503);
+    expect(send).toHaveBeenCalledTimes(1);
+
+    send.mockResolvedValue({});
+    HealthService.clearCache();
+    expect((await api("GET", "/health/storage")).body.status).toBe("ok");
+  });
+
+  it("answers 503 when the database is down", async () => {
+    vi.spyOn(pool, "query").mockRejectedValue(new Error("down") as never);
+    const all = await api("GET", "/health");
+    expect(all.status).toBe(503);
+    expect(all.body.services.database.status).toBe("error");
   });
 });
 

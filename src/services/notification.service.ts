@@ -48,6 +48,14 @@ async function getAccessToken(account: ServiceAccount): Promise<string> {
   return accessToken.value;
 }
 
+/** For health checks: false when push isn't set up, and throws when Google refuses the credentials. */
+export async function checkPush(): Promise<boolean> {
+  const account = serviceAccount();
+  if (!account) return false;
+  await getAccessToken(account);
+  return true;
+}
+
 /** Sends to every device of the given users and forgets devices FCM says are gone. */
 export async function sendToUsers(userIds: string[], message: Message) {
   const account = serviceAccount();
