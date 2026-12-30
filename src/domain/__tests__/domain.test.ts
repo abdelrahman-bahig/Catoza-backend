@@ -8,6 +8,7 @@ import {
   DomainError,
   anchorSchedule,
   firstOccurrence,
+  formatMoney,
   nextOccurrence,
   parseSchedule,
 } from "../index.js";
@@ -286,5 +287,15 @@ describe("Schedule", () => {
     for (const rule of ["", "FREQ=HOURLY", "FREQ=DAILY;COUNT=3", "FREQ=MONTHLY;BYMONTHDAY=0", "FREQ=WEEKLY;BYDAY=XX", "FREQ=DAILY;INTERVAL=0"]) {
       expect(() => parseSchedule(rule), rule).toThrow("Invalid recurrence rule");
     }
+  });
+});
+
+describe("formatMoney", () => {
+  it("uses the currency's own decimals and drops them when zero", () => {
+    expect(formatMoney(123456750n, "EGP")).toBe("1,234,567.50 EGP");
+    expect(formatMoney(100000n, "EGP")).toBe("1,000 EGP");
+    expect(formatMoney(5n, "usd")).toBe("0.05 USD");
+    expect(formatMoney(1500n, "JPY")).toBe("1,500 JPY");
+    expect(formatMoney(1500n, "KWD")).toBe("1.500 KWD");
   });
 });

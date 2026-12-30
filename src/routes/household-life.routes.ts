@@ -56,9 +56,11 @@ householdLifeRouter.post(
   "/households/:householdId/chores",
   requireHouseholdMember(),
   validate({ body: schemas.createChore }),
-  handle(async (req, res) =>
-    res.status(201).json(await Life.createChore({ ...req.body, householdId: household(req) }))
-  )
+  handle(async (req, res) => {
+    const { chore, turn } = await Life.createChore({ ...req.body, householdId: household(req) });
+    Notifications.choreAssigned(turn, user(req));
+    res.status(201).json(chore);
+  })
 );
 householdLifeRouter.get(
   "/households/:householdId/chores",

@@ -5,7 +5,7 @@ import { ApiError } from "../errors.js";
 import { assertMembers, recordChange, resolveCurrency } from "../lib/access.js";
 import { Page } from "../schemas.js";
 
-/** Moves a pending settlement to its final status. Repeating the same decision changes nothing. */
+/** Moves a pending settlement to its final status. Repeating the same decision changes nothing, and `changed` says so. */
 async function decide(
   settlementId: string,
   actorId: string,
@@ -30,7 +30,7 @@ async function decide(
     if (status === "confirmed" && existing.toUser !== actorId) {
       throw ApiError.forbidden("Only the recipient of a payment can confirm its receipt", "NOT_RECIPIENT");
     }
-    if (existing.status === status) return existing;
+    if (existing.status === status) return { settlement: existing, changed: false };
     if (existing.status !== "pending") {
       throw ApiError.conflict(`This settlement is already ${existing.status}`, "SETTLEMENT_FINAL");
     }
@@ -47,7 +47,7 @@ async function decide(
       .where(eq(settlements.id, settlementId))
       .returning();
     await recordChange(tx, "settlement", updated);
-    return updated;
+    return { settlement: updated, changed: true };
   });
 }
 

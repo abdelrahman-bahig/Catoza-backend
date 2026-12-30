@@ -42,8 +42,8 @@ settlementRouter.get(
 settlementRouter.post(
   "/settlements/:id/confirm",
   handle(async (req, res) => {
-    const settlement = await SettlementService.confirmSettlement(req.params.id as string, req.user!.id);
-    Notifications.settlement(settlement, req.user!.id);
+    const { settlement, changed } = await SettlementService.confirmSettlement(req.params.id as string, req.user!.id);
+    if (changed) Notifications.settlement(settlement, req.user!.id);
     res.json(settlement);
   })
 );
@@ -51,8 +51,8 @@ settlementRouter.post(
 settlementRouter.post(
   "/settlements/:id/reject",
   handle(async (req, res) => {
-    const settlement = await SettlementService.rejectSettlement(req.params.id as string, req.user!.id);
-    Notifications.settlement(settlement, req.user!.id);
+    const { settlement, changed } = await SettlementService.rejectSettlement(req.params.id as string, req.user!.id);
+    if (changed) Notifications.settlement(settlement, req.user!.id);
     res.json(settlement);
   })
 );

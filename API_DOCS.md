@@ -996,7 +996,23 @@ Registers or refreshes a Firebase Cloud Messaging (FCM) token for push notificat
 ### `DELETE /api/v1/devices`
 Removes a token. Call it on sign-out with `{ "fcmToken": "..." }`.
 
-Notifications are sent for new and disputed expenses, settlements, notes addressed to someone and chore turns. The server needs `FCM_SERVICE_ACCOUNT_JSON`; without it nothing is sent.
+#### What is sent
+Nobody is notified about their own actions, and repeating a request that changes nothing sends nothing. The server needs `FCM_SERVICE_ACCOUNT_JSON`; without it nothing is sent.
+
+| Event | Who is told |
+|---|---|
+| Expense added, cancelled, or changed in a way that moves money | Its payer, creator and participants. After a change, also those it no longer includes. |
+| Expense disputed | Its payer and creator |
+| Dispute resolved | Payer, creator, participants and whoever disputed it |
+| Comment added | Payer, creator, participants and earlier commenters. The text is not included. |
+| Recurring expense created | Its payer and participants, once per bill even when several missed runs are caught up |
+| Payment recorded | The recipient is asked to confirm it. The payer is told if someone else recorded it. |
+| Payment confirmed, rejected or withdrawn | The other party |
+| Note addressed to someone | That person. The text is not included. |
+| Chore assigned | The assignee, with the due date |
+| Chore due today | The assignee, from the daily job |
+
+Except for disputes, expense notifications skip people who have left the household. `data` always holds `type` (`expense`, `settlement`, `note` or `chore_assignment`), `id` and `householdId`.
 
 ---
 
@@ -1096,8 +1112,9 @@ Requests upload target metadata for a profile picture.
 ### `GET` or `POST /api/v1/internal/cron/daily`
 Triggered automatically once daily by Vercel Cron (schedule: `0 4 * * *`). Performs database maintenance:
 1. Creates recurring expenses that are due, including any missed, and advances `nextRunOn`. Running it twice never creates one twice.
-2. Prunes `sync_operations` records older than 30 days.
-3. Prunes `change_log` entries older than 90 days, expired sessions and old rate-limit counters.
+2. Reminds people about chores due today in the household's time zone. Running it twice never reminds twice.
+3. Prunes `sync_operations` records older than 30 days.
+4. Prunes `change_log` entries older than 90 days, expired sessions and old rate-limit counters.
 
 - **Auth Required:** `Authorization: Bearer <CRON_SECRET>` or `x-cron-secret: <CRON_SECRET>`
 - **Response `200 OK`:**
@@ -1108,6 +1125,7 @@ Triggered automatically once daily by Vercel Cron (schedule: `0 4 * * *`). Perfo
   "results": {
     "recurringProcessed": 2,
     "recurringFailed": 0,
+    "choreReminders": 3,
     "sessionsPruned": 4,
     "syncOperationsPruned": 145,
     "changeLogPruned": 320

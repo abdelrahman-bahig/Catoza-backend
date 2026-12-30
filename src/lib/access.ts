@@ -10,7 +10,7 @@ export type Role = "admin" | "member";
  * Entity lookups by id always go through it, so an outsider gets the same 404 as for
  * an id that doesn't exist.
  */
-export function visibleTo(userId: string, householdId: AnyPgColumn): SQL {
+export function visibleTo(userId: string | AnyPgColumn, householdId: AnyPgColumn): SQL {
   return and(
     eq(memberships.householdId, householdId),
     eq(memberships.userId, userId),
