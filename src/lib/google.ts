@@ -9,6 +9,11 @@ export interface GoogleIdentity {
   picture?: string;
 }
 
+/** Google's photo links end in a size and default to a blurry 96 pixels. */
+const PHOTO = /^https:\/\/[a-z0-9]+\.googleusercontent\.com\//;
+export const isGooglePhoto = (url: string) => PHOTO.test(url);
+const largePhoto = (url: string) => (isGooglePhoto(url) ? url.replace(/=s\d+(-c)?$/, "=s512-c") : url);
+
 const CERTS_URL = "https://www.googleapis.com/oauth2/v1/certs";
 let cache: { certs: Record<string, string>; until: number } | null = null;
 
@@ -45,5 +50,10 @@ export async function verifyGoogleToken(idToken: string): Promise<GoogleIdentity
     throw invalid();
   }
   if (!claims.sub || typeof claims.email !== "string" || claims.email_verified !== true) throw invalid();
-  return { sub: claims.sub, email: claims.email.trim().toLowerCase(), name: claims.name, picture: claims.picture };
+  return {
+    sub: claims.sub,
+    email: claims.email.trim().toLowerCase(),
+    name: claims.name,
+    picture: typeof claims.picture === "string" ? largePhoto(claims.picture) : undefined,
+  };
 }

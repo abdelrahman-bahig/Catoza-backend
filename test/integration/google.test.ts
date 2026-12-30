@@ -70,6 +70,24 @@ describeApi("Google sign-in", () => {
     expect([other.status, other.body.code]).toEqual([409, "GOOGLE_ACCOUNT_MISMATCH"]);
   });
 
+  it("uses the Google photo unless the person chose their own", async () => {
+    const photo = (id: string, size = "s96-c") => `https://lh3.googleusercontent.com/a/${id}=${size}`;
+    const email = `photo-${crypto.randomUUID()}@example.com`;
+    const sub = crypto.randomUUID();
+    await api("POST", "/auth/register", undefined, { email, password: "password1", displayName: "Old" });
+    const avatar = async (picture?: string) => (await signIn(token({ sub, email, picture }))).body;
+
+    expect((await avatar()).user.avatarUrl).toBeNull();
+    expect((await avatar(photo("one"))).user.avatarUrl).toBe(photo("one", "s512-c"));
+    expect((await avatar(photo("two"))).user.avatarUrl).toBe(photo("two", "s512-c"));
+    const last = await avatar();
+    expect(last.user.avatarUrl).toBe(photo("two", "s512-c"));
+
+    const own = "https://example.com/own.jpg";
+    await api("PATCH", "/auth/me", last.tokens.accessToken, { avatarUrl: own });
+    expect((await avatar(photo("three"))).user.avatarUrl).toBe(own);
+  });
+
   it("refuses tokens that Google didn't issue for this app", async () => {
     const bad = {
       "another signer": token({}, pair().privateKey),

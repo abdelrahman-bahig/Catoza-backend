@@ -212,6 +212,7 @@ Signs in with a Google ID token, and creates the account the first time.
 ```
 - **Response `200 OK`** (or `201 Created` for a new account): Same payload as register (`user` and `tokens`).
 - **Errors:** `401 INVALID_GOOGLE_TOKEN`, `409 GOOGLE_ACCOUNT_MISMATCH`, `503 GOOGLE_NOT_CONFIGURED`.
+- `avatarUrl` is set to the Google photo and updated at each Google sign-in, unless the user has set their own avatar.
 - The server needs `GOOGLE_CLIENT_ID`, the web client id that the app requests its token for.
 - The first time someone uses Google with an email that already has a password account, that account is linked to Google, its password stops working and its other devices are signed out. Registration doesn't verify email addresses, so this keeps out anyone who registered someone else's.
 
