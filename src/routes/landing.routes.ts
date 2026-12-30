@@ -14,14 +14,14 @@ const texts = {
   en: {
     title: "Catoza: shared expenses and chores for flatmates",
     headline: "Shared expenses, shopping and chores for your flat",
-    intro: "Add what you paid and Catoza works out who owes whom. Your flatmates see it on their phones too.",
+    intro: "Add what you paid and Catoza works out what you owe and what you're owed. Everyone sees the bills, but only their own share.",
     download: "Download for Android",
     facts: `Version ${release.version}, ${size} MB, Android 11 or newer`,
     elsewhere: "On a computer or iPhone? Open this page on an Android phone. There is no iPhone version.",
     other: "العربية",
     homeAlt: "Catoza's home screen: what you are owed, this month's spending and what needs your attention",
     features: [
-      ["balances", "See who owes whom", "Split a bill equally, by percentage, by shares or by exact amounts. Catoza finds the few transfers that bring everyone to zero, and a payment counts once the person who received it confirms.", "The balances screen, with the transfers that settle everything"],
+      ["balances", "See what you owe, and what you're owed", "Split a bill equally, by percentage, by shares or by exact amounts. Catoza finds the few transfers that bring everyone to zero, and a payment counts once the person who received it confirms.", "The balances screen, with the transfers that settle everything"],
       ["shopping", "One shopping list for everyone", "Anyone can add what's missing. Tick things off as you buy them, then turn them into a shared expense.", "The shopping screen, with items the flatmates added"],
       ["chores", "Chores that take turns", "Set the order once. When someone finishes a chore, it passes to the next person, with a reminder when it's due.", "The chores screen, showing whose turn it is and who is next"],
     ],
@@ -41,14 +41,14 @@ const texts = {
   ar: {
     title: "كاتوزا: مصاريف ومهام الشقة المشتركة",
     headline: "مصاريف الشقة والطلبات والمهام في مكان واحد",
-    intro: "سجّل اللي دفعته، وكاتوزا يحسب مين عليه لمين. وزمايلك في الشقة يشوفوا نفس الحسابات على موبايلاتهم.",
+    intro: "سجّل اللي دفعته، وكاتوزا يحسب اللي ليك واللي عليك. الكل يشوف الفواتير، بس كل واحد يشوف نصيبه هو بس.",
     download: "نزّل التطبيق للأندرويد",
     facts: `إصدار ${release.version}، حجمه ${size} ميجا، لأندرويد 11 أو أحدث`,
     elsewhere: "فاتح من كمبيوتر أو آيفون؟ افتح الصفحة دي من موبايل أندرويد. مفيش نسخة للآيفون.",
     other: "English",
     homeAlt: "الشاشة الرئيسية في كاتوزا: اللي ليك، ومصاريف الشهر، والحاجات اللي محتاجة انتباهك",
     features: [
-      ["balances", "اعرف مين عليه لمين", "قسّم الفاتورة بالتساوي أو بالنسبة أو بالحصص أو بمبالغ محددة. كاتوزا يطلّع أقل تحويلات تصفّر حساب الكل، والتحويل يتحسب لما اللي استلمه يأكده.", "شاشة الحسابات وفيها التحويلات اللي تصفّر حساب الكل"],
+      ["balances", "اعرف اللي ليك واللي عليك", "قسّم الفاتورة بالتساوي أو بالنسبة أو بالحصص أو بمبالغ محددة. كاتوزا يطلّع أقل تحويلات تصفّر حساب الكل، والتحويل يتحسب لما اللي استلمه يأكده.", "شاشة الحسابات وفيها التحويلات اللي تصفّر حساب الكل"],
       ["shopping", "لستة طلبات واحدة للكل", "أي حد يضيف الناقص. علّم على الحاجة لما تشتريها، وبعدين حوّلها لمصروف مشترك.", "شاشة الطلبات وفيها الحاجات اللي ضافها سكان الشقة"],
       ["chores", "المهام بالدور", "حدد الترتيب مرة واحدة. لما حد يخلّص مهمته تروح للي بعده، ويوصله تذكير في ميعادها.", "شاشة المهام وفيها الدور على مين ومين بعده"],
     ],

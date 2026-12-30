@@ -9,13 +9,13 @@ uuidParams(balanceRouter, "householdId");
 balanceRouter.get(
   "/households/:householdId/balances",
   requireHouseholdMember(),
-  handle(async (req, res) => res.json(await BalanceService.getBalances(req.params.householdId as string)))
+  handle(async (req, res) => res.json(await BalanceService.getBalances(req.params.householdId as string, req.user!.id)))
 );
 
 balanceRouter.get(
   "/households/:householdId/balances/suggestions",
   requireHouseholdMember(),
   handle(async (req, res) =>
-    res.json((await BalanceService.getBalances(req.params.householdId as string)).suggestions)
+    res.json((await BalanceService.getBalances(req.params.householdId as string, req.user!.id)).suggestions)
   )
 );

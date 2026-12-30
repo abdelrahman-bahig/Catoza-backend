@@ -177,13 +177,13 @@ householdLifeRouter.post(
   requireHouseholdMember(),
   validate({ body: schemas.createRecurring }),
   handle(async (req, res) =>
-    res.status(201).json(await RecurringService.create({ ...req.body, householdId: household(req) }))
+    res.status(201).json(await RecurringService.create({ ...req.body, householdId: household(req) }, user(req)))
   )
 );
 householdLifeRouter.get(
   "/households/:householdId/recurring",
   requireHouseholdMember(),
-  handle(async (req, res) => res.json(await RecurringService.list(household(req))))
+  handle(async (req, res) => res.json(await RecurringService.list(household(req), user(req))))
 );
 householdLifeRouter.patch(
   "/recurring/:id",

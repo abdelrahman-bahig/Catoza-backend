@@ -22,6 +22,7 @@ import { ApiError, toApiError } from "../errors.js";
 import { EntityType } from "../lib/access.js";
 import { runOnce } from "../lib/idempotency.js";
 import { errorFields, log } from "../lib/log.js";
+import { presentExpense, settlementVisibleTo } from "../lib/privacy.js";
 import * as schemas from "../schemas.js";
 import { ExpenseService, withShares } from "./expense.service.js";
 import { HouseholdLifeService, noteReadableBy, withOptions } from "./household-life.service.js";
@@ -136,6 +137,13 @@ async function apply(tx: Tx, userId: string, op: SyncPushOperation): Promise<App
   }
 }
 
+/** Results are stored for replays, including ones from before shares were private. */
+function presentResult(op: SyncPushOperation, entity: Entity, userId: string): unknown {
+  return op.entityType === "expense" && "shares" in entity
+    ? presentExpense(entity as Entity & Parameters<typeof presentExpense>[0], userId)
+    : entity;
+}
+
 /**
  * Loads the current state of entities as the user may see them. Both pull and snapshot use
  * this, so an entity always has the same shape. `where` picks the rows; deleted ones are left out.
@@ -169,9 +177,14 @@ const loaders: Record<
       .from(memberships)
       .innerJoin(users, eq(memberships.userId, users.id))
       .where(picked(pick, memberships)),
-  expense: async (ex, _u, pick) =>
-    withShares(ex, await ex.select().from(expenses).where(and(picked(pick, expenses), isNull(expenses.deletedAt)))),
-  settlement: (ex, _u, pick) => ex.select().from(settlements).where(picked(pick, settlements)),
+  expense: async (ex, userId, pick) =>
+    withShares(
+      ex,
+      await ex.select().from(expenses).where(and(picked(pick, expenses), isNull(expenses.deletedAt))),
+      userId
+    ),
+  settlement: (ex, userId, pick) =>
+    ex.select().from(settlements).where(and(picked(pick, settlements), settlementVisibleTo(userId))),
   note: (ex, userId, pick) =>
     ex
       .select()
@@ -201,13 +214,13 @@ const loaders: Record<
     ).map((r) => ({ ...r.assignment, householdId: r.householdId })),
   poll: async (ex, _u, pick) => withOptions(ex, await ex.select().from(polls).where(picked(pick, polls))),
   away_period: (ex, _u, pick) => ex.select().from(awayPeriods).where(picked(pick, awayPeriods)),
-  recurring_template: async (ex, _u, pick) =>
+  recurring_template: async (ex, userId, pick) =>
     (
       await ex
         .select()
         .from(recurringTemplates)
         .where(and(picked(pick, recurringTemplates), isNull(recurringTemplates.deletedAt)))
-    ).map(presentRecurring),
+    ).map((r) => presentRecurring(r, userId)),
 };
 
 type HouseholdTable =
@@ -279,7 +292,7 @@ export class SyncService {
           operationId,
           status: replayed ? "duplicate" : "applied",
           version: result.version,
-          serverEntity: result,
+          serverEntity: presentResult(op, result, userId),
         });
       } catch (err) {
         results.push(this.failure(op, err));
@@ -366,10 +379,13 @@ export class SyncService {
         if (justJoined) return { ...page, resyncRequired: true };
 
         const hidden = await this.hiddenNotes(tx, userId, changes);
+        // Settlements are never deleted, so one that didn't load is one the user may not know about.
+        const visible = (c: (typeof changes)[number]) =>
+          !hidden.has(c.entityId) && (c.entityType !== "settlement" || data.has(`settlement:${c.entityId}`));
         return {
           ...page,
           changes: changes
-            .filter((c) => !hidden.has(c.entityId))
+            .filter(visible)
             .map((c) => {
               const entity = data.get(`${c.entityType}:${c.entityId}`) ?? null;
               return { ...c, op: entity ? "upsert" : "delete", data: entity };
@@ -418,7 +434,7 @@ export class SyncService {
           .limit(SNAPSHOT_EXPENSES);
         const page = {
           householdId,
-          expenses: await withShares(tx, rows),
+          expenses: await withShares(tx, rows, userId),
           nextExpenseId: rows.length === SNAPSHOT_EXPENSES ? rows[rows.length - 1].id : null,
         };
         if (afterExpenseId) return page;

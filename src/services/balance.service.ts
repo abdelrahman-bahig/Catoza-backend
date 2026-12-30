@@ -5,7 +5,8 @@ import { balancesFromTotals, suggestSettlements, UserTotals } from "../domain/in
 type TotalsRow = { user_id: string; paid: string; owed: string; sent: string; received: string };
 
 export class BalanceService {
-  static async getBalances(householdId: string) {
+  /** The viewer's own balance, and only the suggested transfers they would send or receive. */
+  static async getBalances(householdId: string, viewerId: string) {
     const [members, totals] = await Promise.all([
       db
         .select({
@@ -58,11 +59,13 @@ export class BalanceService {
     const memberById = new Map(members.map((m) => [m.userId, m]));
 
     return {
-      balances: [...balances.values()].map((b) => ({
+      balances: [...balances.values()].filter((b) => b.userId === viewerId).map((b) => ({
         ...b,
         user: memberById.get(b.userId) ?? { userId: b.userId, displayName: "Unknown", avatarUrl: null },
       })),
-      suggestions: suggestSettlements(balances).map((s) => {
+      suggestions: suggestSettlements(balances)
+        .filter((s) => s.fromUser === viewerId || s.toUser === viewerId)
+        .map((s) => {
         const to = memberById.get(s.toUser);
         return {
           fromUser: s.fromUser,

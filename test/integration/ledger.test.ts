@@ -14,7 +14,7 @@ describeApi("expenses", () => {
     expect(detail.body.events[0].type).toBe("created");
     const list = await api("GET", `/households/${h.id}/expenses?limit=100000`, h.bob.token);
     expect(list.body[0]).toMatchObject({ id: created.id, amountMinor: "1001" });
-    expect(list.body[0].shares).toHaveLength(2);
+    expect(list.body[0].shares).toMatchObject([{ userId: h.bob.id }]);
   });
 
   it("answers bad input with 400, not 500", async () => {
