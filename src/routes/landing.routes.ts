@@ -85,7 +85,7 @@ a:focus-visible, summary:focus-visible { outline: 3px solid var(--ink); outline-
 header { display: flex; align-items: center; justify-content: space-between; padding-block: 16px; background: var(--sage); }
 header b { display: flex; align-items: center; gap: 4px; font-size: 1.35rem; font-weight: 600; }
 header img { width: 60px; height: 60px; }
-header a { padding: 10px; }
+header a { padding: 10px; min-height: 44px; }
 .hero { display: grid; grid-template-columns: 1.05fr 1fr; align-items: center; gap: 24px 48px; background: var(--sage); overflow: clip; }
 .hero > div:first-child { padding-block: 40px 64px; }
 .hero p { margin-top: 18px; }
@@ -116,19 +116,49 @@ header a { padding: 10px; }
 .install li p { margin-top: 6px; }
 .install .get { margin-block: 0 24px; background: #fff; color: var(--deep); }
 .install .get:hover { background: #b5ebda; }
-summary { padding-block: 10px; cursor: pointer; }
+summary { padding-block: 12px; cursor: pointer; }
 code { display: block; direction: ltr; text-align: start; font-size: .9rem; overflow-wrap: anywhere; }
 footer { padding-block: 28px; font-size: .95rem; }
 @media (max-width: 820px) {
-  .hero, .features, .install ol { grid-template-columns: 1fr; }
+  .hero, .features, .install ol { grid-template-columns: minmax(0, 1fr); }
   .hero > div:first-child { padding-block: 12px 0; }
-  .house { width: 100%; max-width: 400px; height: 470px; margin-inline: auto; }
+  .house { width: 100%; max-width: 400px; height: 400px; margin-inline: auto; }
   .house .phone { width: 236px; top: 104px; }
-  .features, .install { padding-block: 52px; }
-  .more { padding-bottom: 52px; }
+  .features, .install { padding-block: 48px; }
+  .features article { display: grid; grid-template-columns: 1fr 1fr; grid-template-rows: 1fr auto auto 1fr; column-gap: 32px; }
+  .features h2 { grid-row: 2; }
+  .features p { grid-row: 3; }
+  .features p { margin-bottom: 0; }
+  .crop { grid-column: 2; grid-row: 1 / -1; height: 300px; margin: 0; padding: 24px 24px 0; }
+  .more { padding-bottom: 48px; }
   .more ul { grid-template-columns: 1fr 1fr; }
+  .install ol { gap: 24px; margin-block: 28px; }
+  .install li { display: grid; grid-template-columns: 44px minmax(0, 1fr); column-gap: 16px; }
+  .install li::before { grid-row: span 2; margin: 0; }
+  .install li p { margin-top: 4px; }
 }
-@media (max-width: 480px) { .more ul { grid-template-columns: 1fr; } .get { display: block; text-align: center; } }
+@media (max-width: 560px) {
+  body { font-size: 16px; }
+  .hero p { margin-top: 12px; }
+  .intro { font-size: 1.1rem; }
+  .get { display: block; margin-top: 22px; text-align: center; }
+  .house { height: 340px; }
+  .features { gap: 36px; padding-block: 40px; }
+  .features article { display: block; }
+  .crop { height: 250px; margin-top: 18px; }
+  .more { padding-bottom: 40px; }
+  .more ul { gap: 0 16px; margin-top: 14px; }
+  .more li { padding-block: 10px; font-size: .95rem; line-height: 1.4; }
+  .install { padding-block: 40px; }
+}
+/* Phones held sideways: keep the picture beside the text, so the download button stays on screen. */
+@media (max-width: 960px) and (max-height: 480px) and (orientation: landscape) {
+  .hero { grid-template-columns: 1.2fr 1fr; align-items: start; }
+  .hero > div:first-child { padding-block: 0 24px; }
+  header { padding-block: 4px; }
+  h1 { font-size: 1.8rem; }
+  .get { margin-top: 16px; }
+}
 `;
 
 const picture = (language: Language, name: string, alt: string, lazy = true) =>
