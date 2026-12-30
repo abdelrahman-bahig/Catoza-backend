@@ -2,13 +2,30 @@ import bcrypt from "bcryptjs";
 import crypto from "crypto";
 import jwt from "jsonwebtoken";
 import { db, users, sessions } from "../db/index.js";
-import { eq, and, gt } from "drizzle-orm";
+import { eq, and, gt, isNull } from "drizzle-orm";
+import { durationEnv, requireEnv } from "../config.js";
 import { ApiError } from "../errors.js";
 
-const JWT_SECRET = process.env.JWT_SECRET || "default_jwt_secret_dev";
-const JWT_REFRESH_SECRET = process.env.JWT_REFRESH_SECRET || "default_jwt_refresh_secret_dev";
-const ACCESS_EXPIRES_IN = "15m";
-const REFRESH_EXPIRES_DAYS = 30;
+const JWT_SECRET = requireEnv("JWT_SECRET");
+const JWT_REFRESH_SECRET = requireEnv("JWT_REFRESH_SECRET");
+if (JWT_SECRET === JWT_REFRESH_SECRET) {
+  throw new Error("JWT_SECRET and JWT_REFRESH_SECRET must differ, or a refresh token works as an access token");
+}
+const ACCESS_SECONDS = durationEnv("JWT_EXPIRES_IN", 15 * 60);
+const REFRESH_SECONDS = durationEnv("JWT_REFRESH_EXPIRES_IN", 30 * 86_400);
+
+// Compared against when the email is unknown, so response time doesn't reveal which emails exist.
+const DUMMY_HASH = bcrypt.hashSync(crypto.randomBytes(16).toString("hex"), 10);
+
+const profileColumns = {
+  id: users.id,
+  email: users.email,
+  displayName: users.displayName,
+  avatarUrl: users.avatarUrl,
+  instapayLink: users.instapayLink,
+  instapayUsername: users.instapayUsername,
+  createdAt: users.createdAt,
+};
 
 function hashToken(token: string): string {
   return crypto.createHash("sha256").update(token).digest("hex");
@@ -22,108 +39,57 @@ export class AuthService {
     avatarUrl?: string;
     instapayLink?: string;
     instapayUsername?: string;
+    deviceName?: string;
   }) {
-    const existing = await db
-      .select({ id: users.id })
-      .from(users)
-      .where(eq(users.email, data.email.toLowerCase()))
-      .limit(1);
-
-    if (existing.length > 0) {
-      throw ApiError.conflict("Email is already registered", "EMAIL_EXISTS");
-    }
-
-    if (data.password.length < 8) {
-      throw ApiError.badRequest("Password must be at least 8 characters long", "WEAK_PASSWORD");
-    }
-
-    const passwordHash = await bcrypt.hash(data.password, 10);
+    const { password, deviceName, ...profile } = data;
     const [user] = await db
       .insert(users)
-      .values({
-        email: data.email.toLowerCase(),
-        displayName: data.displayName,
-        passwordHash,
-        avatarUrl: data.avatarUrl,
-        instapayLink: data.instapayLink,
-        instapayUsername: data.instapayUsername,
-      })
-      .returning({
-        id: users.id,
-        email: users.email,
-        displayName: users.displayName,
-        avatarUrl: users.avatarUrl,
-        instapayLink: users.instapayLink,
-        instapayUsername: users.instapayUsername,
-        createdAt: users.createdAt,
-      });
+      .values({ ...profile, passwordHash: await bcrypt.hash(password, 10) })
+      .onConflictDoNothing({ target: users.email })
+      .returning(profileColumns);
+    if (!user) throw ApiError.conflict("Email is already registered", "EMAIL_EXISTS");
 
-    const tokens = await this.generateTokens(user.id, user.email);
-    return { user, tokens };
+    return { user, tokens: await this.generateTokens(user.id, user.email, deviceName) };
   }
 
   static async login(data: { email: string; password: string; deviceName?: string }) {
-    const [user] = await db
-      .select()
+    const [row] = await db
+      .select({ ...profileColumns, passwordHash: users.passwordHash })
       .from(users)
-      .where(eq(users.email, data.email.toLowerCase()))
+      .where(eq(users.email, data.email))
       .limit(1);
 
-    if (!user) {
-      throw ApiError.unauthorized("Invalid email or password");
-    }
+    const match = await bcrypt.compare(data.password, row?.passwordHash ?? DUMMY_HASH);
+    if (!row || !match) throw ApiError.unauthorized("Invalid email or password");
 
-    const match = await bcrypt.compare(data.password, user.passwordHash);
-    if (!match) {
-      throw ApiError.unauthorized("Invalid email or password");
-    }
-
-    const tokens = await this.generateTokens(user.id, user.email, data.deviceName);
-    return {
-      user: {
-        id: user.id,
-        email: user.email,
-        displayName: user.displayName,
-        avatarUrl: user.avatarUrl,
-        createdAt: user.createdAt,
-      },
-      tokens,
-    };
+    const { passwordHash: _hash, ...user } = row;
+    return { user, tokens: await this.generateTokens(user.id, user.email, data.deviceName) };
   }
 
   static async refresh(refreshToken: string) {
     let payload: { id: string; email: string };
     try {
-      payload = jwt.verify(refreshToken, JWT_REFRESH_SECRET) as { id: string; email: string };
+      payload = jwt.verify(refreshToken, JWT_REFRESH_SECRET, { algorithms: ["HS256"] }) as typeof payload;
     } catch {
       throw ApiError.unauthorized("Invalid or expired refresh token", "INVALID_REFRESH_TOKEN");
     }
 
-    const tokenHash = hashToken(refreshToken);
+    // Checking and revoking in one statement means a token can only ever be exchanged once.
     const [session] = await db
-      .select()
-      .from(sessions)
+      .update(sessions)
+      .set({ revokedAt: new Date() })
       .where(
         and(
           eq(sessions.userId, payload.id),
-          eq(sessions.refreshTokenHash, tokenHash),
-          gt(sessions.expiresAt, new Date())
+          eq(sessions.refreshTokenHash, hashToken(refreshToken)),
+          gt(sessions.expiresAt, new Date()),
+          isNull(sessions.revokedAt)
         )
       )
-      .limit(1);
+      .returning({ deviceName: sessions.deviceName });
+    if (!session) throw ApiError.unauthorized("Refresh token revoked or expired", "REVOKED_SESSION");
 
-    if (!session || session.revokedAt) {
-      throw ApiError.unauthorized("Refresh token revoked or expired", "REVOKED_SESSION");
-    }
-
-    // Revoke old session (rotating refresh token)
-    await db
-      .update(sessions)
-      .set({ revokedAt: new Date() })
-      .where(eq(sessions.id, session.id));
-
-    // Generate new pair
-    return await this.generateTokens(payload.id, payload.email, session.deviceName || undefined);
+    return this.generateTokens(payload.id, payload.email, session.deviceName ?? undefined);
   }
 
   static async logout(refreshToken: string) {
@@ -136,15 +102,7 @@ export class AuthService {
 
   static async getMe(userId: string) {
     const [user] = await db
-      .select({
-        id: users.id,
-        email: users.email,
-        displayName: users.displayName,
-        avatarUrl: users.avatarUrl,
-        instapayLink: users.instapayLink,
-        instapayUsername: users.instapayUsername,
-        createdAt: users.createdAt,
-      })
+      .select(profileColumns)
       .from(users)
       .where(eq(users.id, userId))
       .limit(1);
@@ -165,28 +123,11 @@ export class AuthService {
       instapayUsername?: string;
     }
   ) {
-    const updateData: Record<string, unknown> = {
-      updatedAt: new Date(),
-    };
-
-    if (data.displayName !== undefined) updateData.displayName = data.displayName;
-    if (data.avatarUrl !== undefined) updateData.avatarUrl = data.avatarUrl;
-    if (data.instapayLink !== undefined) updateData.instapayLink = data.instapayLink;
-    if (data.instapayUsername !== undefined) updateData.instapayUsername = data.instapayUsername;
-
     const [updated] = await db
       .update(users)
-      .set(updateData)
+      .set({ ...data, updatedAt: new Date() })
       .where(eq(users.id, userId))
-      .returning({
-        id: users.id,
-        email: users.email,
-        displayName: users.displayName,
-        avatarUrl: users.avatarUrl,
-        instapayLink: users.instapayLink,
-        instapayUsername: users.instapayUsername,
-        updatedAt: users.updatedAt,
-      });
+      .returning({ ...profileColumns, updatedAt: users.updatedAt });
 
     if (!updated) {
       throw ApiError.notFound("User not found");
@@ -197,16 +138,15 @@ export class AuthService {
 
   private static async generateTokens(userId: string, email: string, deviceName?: string) {
     const accessToken = jwt.sign({ id: userId, email }, JWT_SECRET, {
-      expiresIn: ACCESS_EXPIRES_IN,
+      expiresIn: ACCESS_SECONDS,
     });
 
     const refreshTokenRaw = crypto.randomBytes(32).toString("hex");
     const refreshToken = jwt.sign({ id: userId, email, raw: refreshTokenRaw }, JWT_REFRESH_SECRET, {
-      expiresIn: `${REFRESH_EXPIRES_DAYS}d`,
+      expiresIn: REFRESH_SECONDS,
     });
 
-    const expiresAt = new Date();
-    expiresAt.setDate(expiresAt.getDate() + REFRESH_EXPIRES_DAYS);
+    const expiresAt = new Date(Date.now() + REFRESH_SECONDS * 1000);
 
     await db.insert(sessions).values({
       userId,
@@ -218,7 +158,7 @@ export class AuthService {
     return {
       accessToken,
       refreshToken,
-      expiresIn: 15 * 60, // seconds
+      expiresIn: ACCESS_SECONDS,
     };
   }
 }

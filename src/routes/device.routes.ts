@@ -1,54 +1,32 @@
 import { Router } from "express";
 import { z } from "zod";
-import { db, devices } from "../db/index.js";
-import { eq, and } from "drizzle-orm";
+import { handle } from "../lib/http.js";
 import { validate } from "../middleware/validate.js";
-import { requireAuth } from "../middleware/auth.js";
+import { DeviceService } from "../services/notification.service.js";
 
 export const deviceRouter = Router();
 
-deviceRouter.use(requireAuth);
-
-const registerDeviceSchema = z.object({
-  fcmToken: z.string().min(10),
+const fcmToken = z.string().min(10).max(4096);
+const registerSchema = z.object({
+  fcmToken,
   platform: z.enum(["android", "ios", "web"]).default("android"),
 });
 
 deviceRouter.post(
   "/",
-  validate({ body: registerDeviceSchema }),
-  async (req, res, next) => {
-    try {
-      const { fcmToken, platform } = req.body;
-      const userId = req.user!.id;
+  validate({ body: registerSchema }),
+  handle(async (req, res) => {
+    const { id, created } = await DeviceService.register(req.user!.id, req.body.fcmToken, req.body.platform);
+    res.status(created ? 201 : 200).json({ message: created ? "Device registered" : "Device refreshed", id });
+  })
+);
 
-      const [existing] = await db
-        .select()
-        .from(devices)
-        .where(and(eq(devices.userId, userId), eq(devices.fcmToken, fcmToken)))
-        .limit(1);
-
-      if (existing) {
-        await db
-          .update(devices)
-          .set({ lastSeenAt: new Date() })
-          .where(eq(devices.id, existing.id));
-
-        return res.json({ message: "Device refreshed", id: existing.id });
-      }
-
-      const [newDevice] = await db
-        .insert(devices)
-        .values({
-          userId,
-          fcmToken,
-          platform,
-        })
-        .returning();
-
-      res.status(201).json({ message: "Device registered", id: newDevice.id });
-    } catch (error) {
-      next(error);
-    }
-  }
+/** Call on sign-out, so the phone stops receiving this account's notifications. */
+deviceRouter.delete(
+  "/",
+  validate({ body: z.object({ fcmToken }) }),
+  handle(async (req, res) => {
+    await DeviceService.unregister(req.user!.id, req.body.fcmToken);
+    res.json({ message: "Device removed" });
+  })
 );

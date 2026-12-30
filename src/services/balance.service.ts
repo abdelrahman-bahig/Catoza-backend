@@ -1,140 +1,78 @@
-import { db, expenses, expenseShares, settlements, memberships, users } from "../db/index.js";
-import { eq, and, sql } from "drizzle-orm";
-import {
-  computeHouseholdBalances,
-  suggestSettlements,
-  ExpenseRecord,
-  SettlementRecord,
-  ExpenseStatus,
-  SettlementStatus,
-} from "../domain/index.js";
+import { eq, sql } from "drizzle-orm";
+import { db, memberships, users } from "../db/index.js";
+import { balancesFromTotals, suggestSettlements, UserTotals } from "../domain/index.js";
+
+type TotalsRow = { user_id: string; paid: string; owed: string; sent: string; received: string };
 
 export class BalanceService {
   static async getBalances(householdId: string) {
-    // 1. Get members
-    const memberRows = await db
-      .select({
-        userId: users.id,
-        displayName: users.displayName,
-        email: users.email,
-        avatarUrl: users.avatarUrl,
-        instapayLink: users.instapayLink,
-        instapayUsername: users.instapayUsername,
-        status: memberships.status,
-      })
-      .from(memberships)
-      .innerJoin(users, eq(memberships.userId, users.id))
-      .where(eq(memberships.householdId, householdId));
-
-    const memberIds = memberRows.map((m) => m.userId);
-
-    // 2. Load active expenses and shares
-    const expenseRows = await db
-      .select({
-        id: expenses.id,
-        householdId: expenses.householdId,
-        payerId: expenses.payerId,
-        amountMinor: expenses.amountMinor,
-        status: expenses.status,
-      })
-      .from(expenses)
-      .where(
-        and(
-          eq(expenses.householdId, householdId),
-          eq(expenses.status, "active"),
-          sql`${expenses.deletedAt} IS NULL`
-        )
-      );
-
-    const expenseIds = expenseRows.map((e) => e.id);
-    let allShares: { expenseId: string; userId: string; shareMinor: bigint }[] = [];
-
-    if (expenseIds.length > 0) {
-      allShares = await db
+    const [members, totals] = await Promise.all([
+      db
         .select({
-          expenseId: expenseShares.expenseId,
-          userId: expenseShares.userId,
-          shareMinor: expenseShares.shareMinor,
+          userId: users.id,
+          displayName: users.displayName,
+          email: users.email,
+          avatarUrl: users.avatarUrl,
+          instapayLink: users.instapayLink,
+          instapayUsername: users.instapayUsername,
+          status: memberships.status,
         })
-        .from(expenseShares)
-        .where(sql`${expenseShares.expenseId} IN (${sql.join(expenseIds.map(id => sql`${id}`), sql`, `)})`);
-    }
-
-    const expenseRecords: ExpenseRecord[] = expenseRows.map((e) => ({
-      id: e.id,
-      householdId: e.householdId,
-      payerId: e.payerId,
-      amountMinor: e.amountMinor,
-      status: e.status as ExpenseStatus,
-      shares: allShares
-        .filter((s) => s.expenseId === e.id)
-        .map((s) => ({ userId: s.userId, shareMinor: s.shareMinor })),
-    }));
-
-    // 3. Load confirmed settlements
-    const settlementRows = await db
-      .select({
-        id: settlements.id,
-        householdId: settlements.householdId,
-        fromUser: settlements.fromUser,
-        toUser: settlements.toUser,
-        amountMinor: settlements.amountMinor,
-        status: settlements.status,
-      })
-      .from(settlements)
-      .where(
-        and(
-          eq(settlements.householdId, householdId),
-          eq(settlements.status, "confirmed")
+        .from(memberships)
+        .innerJoin(users, eq(memberships.userId, users.id))
+        .where(eq(memberships.householdId, householdId)),
+      // One statement, so every figure comes from the same moment.
+      db.execute<TotalsRow>(sql`
+        WITH active AS (
+          SELECT id, payer_id, amount_minor FROM expenses
+          WHERE household_id = ${householdId} AND status = 'active' AND deleted_at IS NULL
+        ), confirmed AS (
+          SELECT from_user, to_user, amount_minor FROM settlements
+          WHERE household_id = ${householdId} AND status = 'confirmed'
+        ), entries (user_id, paid, owed, sent, received) AS (
+          SELECT payer_id, amount_minor, 0, 0, 0 FROM active
+          UNION ALL
+          SELECT s.user_id, 0, s.share_minor, 0, 0 FROM expense_shares s JOIN active a ON a.id = s.expense_id
+          UNION ALL
+          SELECT from_user, 0, 0, amount_minor, 0 FROM confirmed
+          UNION ALL
+          SELECT to_user, 0, 0, 0, amount_minor FROM confirmed
         )
-      );
+        SELECT user_id, sum(paid)::text AS paid, sum(owed)::text AS owed,
+               sum(sent)::text AS sent, sum(received)::text AS received
+        FROM entries GROUP BY user_id`),
+    ]);
 
-    const settlementRecords: SettlementRecord[] = settlementRows.map((s) => ({
-      id: s.id,
-      householdId: s.householdId,
-      fromUser: s.fromUser,
-      toUser: s.toUser,
-      amountMinor: s.amountMinor,
-      status: s.status as SettlementStatus,
-    }));
-
-    // 4. Compute domain balances
-    const balanceMap = computeHouseholdBalances(memberIds, expenseRecords, settlementRecords);
-
-    // 5. Compute settle-up suggestions
-    const suggestions = suggestSettlements(balanceMap);
-
-    // 6. Enrich with user info
-    const enrichedBalances = Array.from(balanceMap.values()).map((b) => {
-      const user = memberRows.find((m) => m.userId === b.userId);
-      return {
-        ...b,
-        paidMinor: b.paidMinor.toString(),
-        owedSharesMinor: b.owedSharesMinor.toString(),
-        settlementsSentMinor: b.settlementsSentMinor.toString(),
-        settlementsReceivedMinor: b.settlementsReceivedMinor.toString(),
-        netBalanceMinor: b.netBalanceMinor.toString(),
-        user: user || { userId: b.userId, displayName: "Unknown", avatarUrl: null },
-      };
-    });
-
-    const enrichedSuggestions = suggestions.map((s) => {
-      const fromUser = memberRows.find((m) => m.userId === s.fromUser);
-      const toUser = memberRows.find((m) => m.userId === s.toUser);
-      return {
-        fromUser: s.fromUser,
-        fromUserName: fromUser?.displayName || "Unknown",
-        toUser: s.toUser,
-        toUserName: toUser?.displayName || "Unknown",
-        amountMinor: s.amountMinor.toString(),
-        toInstapayLink: toUser?.instapayLink || null,
-        toInstapayUsername: toUser?.instapayUsername || null,
-      };
-    });
+    const balances = balancesFromTotals(
+      members.map((m) => m.userId),
+      totals.rows.map(
+        (r): UserTotals => ({
+          userId: r.user_id,
+          paidMinor: BigInt(r.paid),
+          owedSharesMinor: BigInt(r.owed),
+          settlementsSentMinor: BigInt(r.sent),
+          settlementsReceivedMinor: BigInt(r.received),
+        })
+      )
+    );
+    const memberById = new Map(members.map((m) => [m.userId, m]));
 
     return {
-      balances: enrichedBalances,
-      suggestions: enrichedSuggestions,
+      balances: [...balances.values()].map((b) => ({
+        ...b,
+        user: memberById.get(b.userId) ?? { userId: b.userId, displayName: "Unknown", avatarUrl: null },
+      })),
+      suggestions: suggestSettlements(balances).map((s) => {
+        const to = memberById.get(s.toUser);
+        return {
+          fromUser: s.fromUser,
+          fromUserName: memberById.get(s.fromUser)?.displayName ?? "Unknown",
+          toUser: s.toUser,
+          toUserName: to?.displayName ?? "Unknown",
+          amountMinor: s.amountMinor,
+          toInstapayLink: to?.instapayLink ?? null,
+          toInstapayUsername: to?.instapayUsername ?? null,
+        };
+      }),
     };
   }
 }

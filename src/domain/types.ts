@@ -6,7 +6,7 @@ export type SettlementStatus = "pending" | "confirmed" | "rejected";
 export interface ParticipantShareInput {
   userId: string;
   // For 'exact', exact amount in minor units
-  exactMinor?: bigint | number;
+  exactMinor?: bigint | number | string;
   // For 'percentage', value out of 100 (e.g. 33.33)
   percentage?: number;
   // For 'shares', weight/units (e.g. 2 for 2 shares)
@@ -39,12 +39,15 @@ export interface SettlementRecord {
   status: SettlementStatus;
 }
 
-export interface UserBalance {
+export interface UserTotals {
   userId: string;
   paidMinor: bigint;
   owedSharesMinor: bigint;
   settlementsSentMinor: bigint;
   settlementsReceivedMinor: bigint;
+}
+
+export interface UserBalance extends UserTotals {
   netBalanceMinor: bigint; // positive = owed money (creditor), negative = owes money (debtor)
 }
 

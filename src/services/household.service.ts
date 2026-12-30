@@ -1,152 +1,133 @@
 import crypto from "crypto";
-import { db, households, memberships, users, changeLog } from "../db/index.js";
-import { eq, and } from "drizzle-orm";
+import { and, eq, getTableColumns, ne, sql } from "drizzle-orm";
+import { db, households, memberships, Tx, users } from "../db/index.js";
 import { ApiError } from "../errors.js";
+import { recordChange } from "../lib/access.js";
 
-function generateInviteCode(): string {
-  return crypto.randomBytes(4).toString("hex").toUpperCase(); // e.g. "A3F8B2C1"
+const INVITE_DAYS = 14;
+// No I, L, O or U, which are easy to misread. 8 characters give 40 bits.
+const INVITE_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+
+function newInvite() {
+  const code = Array.from({ length: 8 }, () => INVITE_ALPHABET[crypto.randomInt(32)]).join("");
+  return { code, hash: hashInviteCode(code), expiresAt: new Date(Date.now() + INVITE_DAYS * 86_400_000) };
 }
 
 function hashInviteCode(code: string): string {
   return crypto.createHash("sha256").update(code.trim().toUpperCase()).digest("hex");
 }
 
+/** Everything except the invite hash, which is short enough to reverse by brute force. */
+export const { inviteCodeHash: _secret, ...householdColumns } = getTableColumns(households);
+
+/** Locks the household so membership rules, such as keeping an admin, hold under concurrency. */
+async function lockHousehold(tx: Tx, householdId: string) {
+  await tx.select({ id: households.id }).from(households).where(eq(households.id, householdId)).for("update");
+}
+
+async function hasOtherMembers(tx: Tx, householdId: string, exceptMembershipId: string, onlyAdmins: boolean) {
+  const [row] = await tx
+    .select({ id: memberships.id })
+    .from(memberships)
+    .where(
+      and(
+        eq(memberships.householdId, householdId),
+        ne(memberships.id, exceptMembershipId),
+        ne(memberships.status, "left"),
+        onlyAdmins ? eq(memberships.role, "admin") : undefined
+      )
+    )
+    .limit(1);
+  return Boolean(row);
+}
+
 export class HouseholdService {
-  static async createHousehold(userId: string, data: { name: string; currency?: string; timezone?: string }) {
-    const inviteCode = generateInviteCode();
-    const inviteCodeHash = hashInviteCode(inviteCode);
-    const expiresAt = new Date();
-    expiresAt.setDate(expiresAt.getDate() + 14); // 14 days valid
+  static async createHousehold(
+    userId: string,
+    data: { name: string; currency?: string; timezone?: string }
+  ) {
+    const invite = newInvite();
+    return db.transaction(async (tx) => {
+      const [household] = await tx
+        .insert(households)
+        .values({
+          name: data.name,
+          currency: data.currency,
+          timezone: data.timezone,
+          inviteCodeHash: invite.hash,
+          inviteCodeExpiresAt: invite.expiresAt,
+          createdBy: userId,
+        })
+        .returning(householdColumns);
+      const [membership] = await tx
+        .insert(memberships)
+        .values({ householdId: household.id, userId, role: "admin", status: "active" })
+        .returning();
+      await recordChange(tx, "household", { ...household, householdId: household.id });
+      await recordChange(tx, "membership", membership);
 
-    const [household] = await db
-      .insert(households)
-      .values({
-        name: data.name,
-        currency: data.currency || "EGP",
-        timezone: data.timezone || "Africa/Cairo",
-        inviteCodeHash,
-        inviteCodeExpiresAt: expiresAt,
-        createdBy: userId,
-      })
-      .returning();
-
-    const [membership] = await db
-      .insert(memberships)
-      .values({
-        householdId: household.id,
-        userId,
-        role: "admin",
-        status: "active",
-      })
-      .returning();
-
-    // Append to change_log
-    await db.insert(changeLog).values({
-      householdId: household.id,
-      entityType: "household",
-      entityId: household.id,
-      op: "upsert",
-      version: household.version,
+      return { household, membership, inviteCode: invite.code }; // Only shown now and on regeneration
     });
-
-    return {
-      household,
-      membership,
-      inviteCode, // Returned only upon creation or regeneration
-    };
   }
 
   static async joinByInviteCode(userId: string, inviteCode: string) {
-    const codeHash = hashInviteCode(inviteCode);
+    return db.transaction(async (tx) => {
+      const [household] = await tx
+        .select(householdColumns)
+        .from(households)
+        .where(eq(households.inviteCodeHash, hashInviteCode(inviteCode)))
+        .limit(1)
+        .for("update");
 
-    const [household] = await db
-      .select()
-      .from(households)
-      .where(eq(households.inviteCodeHash, codeHash))
-      .limit(1);
-
-    if (!household) {
-      throw ApiError.badRequest("Invalid invite code", "INVALID_INVITE_CODE");
-    }
-
-    if (household.inviteCodeExpiresAt && household.inviteCodeExpiresAt < new Date()) {
-      throw ApiError.badRequest("Invite code has expired", "INVITE_CODE_EXPIRED");
-    }
-
-    // Check if user is already a member
-    const [existingMembership] = await db
-      .select()
-      .from(memberships)
-      .where(
-        and(
-          eq(memberships.householdId, household.id),
-          eq(memberships.userId, userId)
-        )
-      )
-      .limit(1);
-
-    if (existingMembership) {
-      if (existingMembership.status === "left") {
-        const [updated] = await db
-          .update(memberships)
-          .set({ status: "active", updatedAt: new Date(), version: existingMembership.version + 1 })
-          .where(eq(memberships.id, existingMembership.id))
-          .returning();
-
-        await db.insert(changeLog).values({
-          householdId: household.id,
-          entityType: "membership",
-          entityId: updated.id,
-          op: "upsert",
-          version: updated.version,
-        });
-
-        return { household, membership: updated };
+      if (!household) throw ApiError.badRequest("Invalid invite code", "INVALID_INVITE_CODE");
+      if (household.inviteCodeExpiresAt && household.inviteCodeExpiresAt < new Date()) {
+        throw ApiError.badRequest("Invite code has expired", "INVITE_CODE_EXPIRED");
       }
-      throw ApiError.conflict("You are already a member of this household", "ALREADY_MEMBER");
-    }
 
-    const [newMembership] = await db
-      .insert(memberships)
-      .values({
-        householdId: household.id,
-        userId,
-        role: "member",
-        status: "active",
-      })
-      .returning();
+      const [existing] = await tx
+        .select()
+        .from(memberships)
+        .where(and(eq(memberships.householdId, household.id), eq(memberships.userId, userId)));
+      if (existing && existing.status !== "left") {
+        throw ApiError.conflict("You are already a member of this household", "ALREADY_MEMBER");
+      }
 
-    await db.insert(changeLog).values({
-      householdId: household.id,
-      entityType: "membership",
-      entityId: newMembership.id,
-      op: "upsert",
-      version: newMembership.version,
+      // A returning member starts over as a regular member, unless nobody else is left to run it.
+      const role = (await hasOtherMembers(tx, household.id, existing?.id ?? household.id, true))
+        ? "member"
+        : "admin";
+      const [membership] = existing
+        ? await tx
+            .update(memberships)
+            .set({
+              status: "active",
+              role,
+              joinedAt: sql`now()`,
+              updatedAt: new Date(),
+              version: existing.version + 1,
+            })
+            .where(eq(memberships.id, existing.id))
+            .returning()
+        : await tx
+            .insert(memberships)
+            .values({ householdId: household.id, userId, role, status: "active" })
+            .returning();
+      await recordChange(tx, "membership", membership);
+      return { household, membership };
     });
-
-    return { household, membership: newMembership };
   }
 
   static async generateNewInviteCode(householdId: string) {
-    const inviteCode = generateInviteCode();
-    const inviteCodeHash = hashInviteCode(inviteCode);
-    const expiresAt = new Date();
-    expiresAt.setDate(expiresAt.getDate() + 14);
-
+    const invite = newInvite();
     await db
       .update(households)
-      .set({
-        inviteCodeHash,
-        inviteCodeExpiresAt: expiresAt,
-        updatedAt: new Date(),
-      })
+      .set({ inviteCodeHash: invite.hash, inviteCodeExpiresAt: invite.expiresAt, updatedAt: new Date() })
       .where(eq(households.id, householdId));
-
-    return { inviteCode, expiresAt };
+    return { inviteCode: invite.code, expiresAt: invite.expiresAt };
   }
 
   static async listMembers(householdId: string) {
-    const rows = await db
+    return db
       .select({
         membershipId: memberships.id,
         role: memberships.role,
@@ -162,57 +143,73 @@ export class HouseholdService {
       .from(memberships)
       .innerJoin(users, eq(memberships.userId, users.id))
       .where(eq(memberships.householdId, householdId));
-
-    return rows;
   }
 
+  /**
+   * Members may change their own status and admins may remove others or change roles.
+   * Someone who left can only come back with an invite code.
+   */
   static async updateMembership(
     membershipId: string,
+    actorId: string,
     data: { role?: "admin" | "member"; status?: "active" | "away" | "left" }
   ) {
-    const [existing] = await db
-      .select()
-      .from(memberships)
-      .where(eq(memberships.id, membershipId))
-      .limit(1);
+    return db.transaction(async (tx) => {
+      const [target] = await tx
+        .select({ householdId: memberships.householdId })
+        .from(memberships)
+        .where(eq(memberships.id, membershipId));
+      if (!target) throw ApiError.notFound("Membership not found");
+      await lockHousehold(tx, target.householdId);
 
-    if (!existing) {
-      throw ApiError.notFound("Membership not found");
-    }
+      const rows = await tx
+        .select()
+        .from(memberships)
+        .where(eq(memberships.householdId, target.householdId));
+      const actor = rows.find((m) => m.userId === actorId && m.status !== "left");
+      const existing = rows.find((m) => m.id === membershipId);
+      if (!actor || !existing) throw ApiError.notFound("Membership not found");
 
-    const [updated] = await db
-      .update(memberships)
-      .set({
-        ...(data.role && { role: data.role }),
-        ...(data.status && { status: data.status }),
-        version: existing.version + 1,
-        updatedAt: new Date(),
-      })
-      .where(eq(memberships.id, membershipId))
-      .returning();
+      const isSelf = existing.userId === actorId;
+      if (actor.role !== "admin" && (data.role || !isSelf)) {
+        throw ApiError.forbidden("Household admin privileges required", "ADMIN_REQUIRED");
+      }
+      if (existing.status === "left") {
+        throw ApiError.conflict("This person left. They can rejoin with an invite code.", "MEMBER_LEFT");
+      }
 
-    await db.insert(changeLog).values({
-      householdId: existing.householdId,
-      entityType: "membership",
-      entityId: updated.id,
-      op: "upsert",
-      version: updated.version,
+      const losesAdmin = existing.role === "admin" && (data.role === "member" || data.status === "left");
+      if (
+        losesAdmin &&
+        !(await hasOtherMembers(tx, target.householdId, membershipId, true)) &&
+        (data.status !== "left" || (await hasOtherMembers(tx, target.householdId, membershipId, false)))
+      ) {
+        throw ApiError.conflict("Make someone else an admin first", "LAST_ADMIN");
+      }
+
+      const [updated] = await tx
+        .update(memberships)
+        .set({ ...data, version: existing.version + 1, updatedAt: new Date() })
+        .where(eq(memberships.id, membershipId))
+        .returning();
+
+      // A removed person may still know the invite code, so retire it.
+      if (data.status === "left" && !isSelf) {
+        await tx
+          .update(households)
+          .set({ inviteCodeHash: null, inviteCodeExpiresAt: null, updatedAt: new Date() })
+          .where(eq(households.id, target.householdId));
+      }
+      await recordChange(tx, "membership", updated);
+      return updated;
     });
-
-    return updated;
   }
 
   static async getUserHouseholds(userId: string) {
-    const rows = await db
-      .select({
-        household: households,
-        role: memberships.role,
-        status: memberships.status,
-      })
+    return db
+      .select({ household: householdColumns, role: memberships.role, status: memberships.status })
       .from(memberships)
       .innerJoin(households, eq(memberships.householdId, households.id))
-      .where(eq(memberships.userId, userId));
-
-    return rows;
+      .where(and(eq(memberships.userId, userId), ne(memberships.status, "left")));
   }
 }

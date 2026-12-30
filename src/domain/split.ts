@@ -119,19 +119,21 @@ export function calculateShares(
     }
 
     case "shares": {
-      // Weighted shares (e.g., room sizes, ratios)
-      let totalWeight = 0;
-      for (const p of sorted) {
-        if (p.shares === undefined || p.shares === null || p.shares <= 0) {
+      // Weighted shares (e.g., room sizes, ratios). Scaled so weights like 1.5 stay in integer math.
+      const WEIGHT_SCALE = 10000;
+      let totalWeight = 0n;
+      const weights = sorted.map((p) => {
+        const weight = Number.isFinite(p.shares) ? BigInt(Math.round(p.shares! * WEIGHT_SCALE)) : 0n;
+        if (weight <= 0n) {
           throw new DomainError(`Share weight must be greater than 0 for ${p.userId}`, "INVALID_WEIGHT");
         }
-        totalWeight += p.shares;
-      }
+        totalWeight += weight;
+        return weight;
+      });
 
-      const totalWeightBig = BigInt(totalWeight);
       let sumCalculated = 0n;
-      const initialShares = sorted.map((p) => {
-        const share = (totalAmountMinor * BigInt(p.shares!)) / totalWeightBig;
+      const initialShares = weights.map((weight) => {
+        const share = (totalAmountMinor * weight) / totalWeight;
         sumCalculated += share;
         return share;
       });

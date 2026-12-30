@@ -6,6 +6,10 @@ import {
   ExpenseRecord,
   SettlementRecord,
   DomainError,
+  anchorSchedule,
+  firstOccurrence,
+  nextOccurrence,
+  parseSchedule,
 } from "../index.js";
 
 describe("Domain Core: Money & Splits", () => {
@@ -251,5 +255,36 @@ describe("Domain Core: Worked Example Ledger & Balances", () => {
     expect(remainingSuggestions).toEqual([
       { fromUser: "B", toUser: "A", amountMinor: 40n },
     ]);
+  });
+});
+
+describe("Schedule", () => {
+  const run = (rule: string, start: string, count: number) => {
+    const first = new Date(`${start}T00:00:00Z`);
+    const schedule = anchorSchedule(parseSchedule(rule), first);
+    const days = [firstOccurrence(schedule, first)];
+    while (days.length < count) days.push(nextOccurrence(schedule, days[days.length - 1]));
+    return days.map((d) => d.toISOString().slice(0, 10));
+  };
+
+  it("keeps the day of month through short months", () => {
+    expect(run("FREQ=MONTHLY", "2028-01-31", 4)).toEqual(["2028-01-31", "2028-02-29", "2028-03-31", "2028-04-30"]);
+    expect(run("FREQ=MONTHLY;BYMONTHDAY=-1", "2027-01-10", 3)).toEqual(["2027-01-31", "2027-02-28", "2027-03-31"]);
+    expect(run("FREQ=MONTHLY;BYMONTHDAY=1", "2027-12-15", 2)).toEqual(["2028-01-01", "2028-02-01"]);
+    expect(run("FREQ=YEARLY", "2028-02-29", 5).at(-1)).toBe("2032-02-29");
+  });
+
+  it("handles intervals and weekdays", () => {
+    expect(run("FREQ=DAILY;INTERVAL=3", "2027-02-27", 2)).toEqual(["2027-02-27", "2027-03-02"]);
+    // 2027-01-01 is a Friday.
+    expect(run("FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,SU", "2027-01-01", 4)).toEqual([
+      "2027-01-03", "2027-01-11", "2027-01-17", "2027-01-25",
+    ]);
+  });
+
+  it("rejects rules it cannot follow", () => {
+    for (const rule of ["", "FREQ=HOURLY", "FREQ=DAILY;COUNT=3", "FREQ=MONTHLY;BYMONTHDAY=0", "FREQ=WEEKLY;BYDAY=XX", "FREQ=DAILY;INTERVAL=0"]) {
+      expect(() => parseSchedule(rule), rule).toThrow("Invalid recurrence rule");
+    }
   });
 });

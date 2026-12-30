@@ -1,5 +1,6 @@
 import { Router } from "express";
 import { pool } from "../db/index.js";
+import { errorFields, log } from "../lib/log.js";
 
 export const healthRouter = Router();
 
@@ -11,12 +12,14 @@ healthRouter.get("/", async (_req, res) => {
     const start = Date.now();
     await pool.query("SELECT 1");
     latencyMs = Date.now() - start;
-  } catch (err: any) {
-    dbStatus = "error: " + err.message;
+  } catch (err) {
+    // Details stay in the log: driver messages can name hosts and users.
+    dbStatus = "error";
+    log("error", "health check failed", errorFields(err));
   }
 
   res.setHeader("Cache-Control", "no-store");
-  res.json({
+  res.status(dbStatus === "ok" ? 200 : 503).json({
     status: dbStatus === "ok" ? "healthy" : "degraded",
     database: {
       status: dbStatus,

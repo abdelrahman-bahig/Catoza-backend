@@ -1,99 +1,57 @@
 import { Router } from "express";
 import { z } from "zod";
-import { HouseholdService } from "../services/household.service.js";
+import { handle, uuidParams } from "../lib/http.js";
+import { requireHouseholdAdmin, requireHouseholdMember } from "../middleware/auth.js";
+import { rateLimit } from "../middleware/rate-limit.js";
 import { validate } from "../middleware/validate.js";
-import { requireAuth, requireHouseholdMember, requireHouseholdAdmin } from "../middleware/auth.js";
+import * as schemas from "../schemas.js";
+import { HouseholdService } from "../services/household.service.js";
 
 export const householdRouter = Router();
+uuidParams(householdRouter, "id");
 
-householdRouter.use(requireAuth);
+const joinSchema = z.object({ inviteCode: z.string().min(4).max(32) });
+const joinLimit = rateLimit({ name: "join", max: 20, windowSeconds: 3600, key: (r) => r.user!.id });
 
-const createHouseholdSchema = z.object({
-  name: z.string().min(1).max(100),
-  currency: z.string().length(3).optional(),
-  timezone: z.string().optional(),
-});
-
-const joinHouseholdSchema = z.object({
-  inviteCode: z.string().min(4).max(32),
-});
-
-const updateMembershipSchema = z.object({
-  role: z.enum(["admin", "member"]).optional(),
-  status: z.enum(["active", "away", "left"]).optional(),
-});
-
-householdRouter.get("/my", async (req, res, next) => {
-  try {
-    const list = await HouseholdService.getUserHouseholds(req.user!.id);
-    res.json(list);
-  } catch (error) {
-    next(error);
-  }
-});
+householdRouter.get(
+  "/my",
+  handle(async (req, res) => res.json(await HouseholdService.getUserHouseholds(req.user!.id)))
+);
 
 householdRouter.post(
   "/",
-  validate({ body: createHouseholdSchema }),
-  async (req, res, next) => {
-    try {
-      const result = await HouseholdService.createHousehold(req.user!.id, req.body);
-      res.status(201).json(result);
-    } catch (error) {
-      next(error);
-    }
-  }
+  validate({ body: schemas.createHousehold }),
+  handle(async (req, res) =>
+    res.status(201).json(await HouseholdService.createHousehold(req.user!.id, req.body))
+  )
 );
 
 householdRouter.post(
   "/join",
-  validate({ body: joinHouseholdSchema }),
-  async (req, res, next) => {
-    try {
-      const result = await HouseholdService.joinByInviteCode(req.user!.id, req.body.inviteCode);
-      res.json(result);
-    } catch (error) {
-      next(error);
-    }
-  }
+  joinLimit,
+  validate({ body: joinSchema }),
+  handle(async (req, res) =>
+    res.json(await HouseholdService.joinByInviteCode(req.user!.id, req.body.inviteCode))
+  )
 );
 
 householdRouter.get(
   "/:id/members",
   requireHouseholdMember("id"),
-  async (req, res, next) => {
-    try {
-      const members = await HouseholdService.listMembers(req.params.id as string);
-      res.json(members);
-    } catch (error) {
-      next(error);
-    }
-  }
+  handle(async (req, res) => res.json(await HouseholdService.listMembers(req.params.id as string)))
 );
 
 householdRouter.post(
   "/:id/invite-code",
   requireHouseholdMember("id"),
   requireHouseholdAdmin,
-  async (req, res, next) => {
-    try {
-      const result = await HouseholdService.generateNewInviteCode(req.params.id as string);
-      res.json(result);
-    } catch (error) {
-      next(error);
-    }
-  }
+  handle(async (req, res) => res.json(await HouseholdService.generateNewInviteCode(req.params.id as string)))
 );
 
 householdRouter.patch(
   "/memberships/:id",
-  validate({ body: updateMembershipSchema }),
-  async (req, res, next) => {
-    try {
-      const updated = await HouseholdService.updateMembership(req.params.id as string, req.body);
-      res.json(updated);
-    } catch (error) {
-      next(error);
-    }
-  }
+  validate({ body: schemas.updateMembership }),
+  handle(async (req, res) =>
+    res.json(await HouseholdService.updateMembership(req.params.id as string, req.user!.id, req.body))
+  )
 );

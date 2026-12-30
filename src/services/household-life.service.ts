@@ -1,60 +1,139 @@
+import { and, asc, desc, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
+import { z } from "zod";
 import {
-  db,
-  notes,
-  noteReads,
-  chores,
-  choreAssignments,
-  shoppingItems,
-  polls,
-  pollOptions,
-  pollVotes,
   awayPeriods,
-  changeLog,
+  choreAssignments,
+  chores,
+  db,
+  Executor,
+  inTx,
+  memberships,
+  noteReads,
+  notes,
+  pollOptions,
+  polls,
+  pollVotes,
+  shoppingItems,
+  Tx,
   users,
 } from "../db/index.js";
-import { eq, and, or, sql, desc } from "drizzle-orm";
+import { CHORE_SCHEDULES, nextOccurrence } from "../domain/index.js";
 import { ApiError } from "../errors.js";
+import { assertMembers, assertVersion, recordChange, roleIn, visibleTo } from "../lib/access.js";
+import * as schemas from "../schemas.js";
+import { Page } from "../schemas.js";
 import { ExpenseService } from "./expense.service.js";
+
+type InHousehold<T> = T & { householdId: string };
+
+/** Notes the user may read: public ones, their own, and ones addressed to them. */
+export const noteReadableBy = (userId: string) =>
+  or(eq(notes.visibility, "all"), eq(notes.authorId, userId), eq(notes.recipientId, userId))!;
+
+async function lockNote(tx: Tx, noteId: string, actorId: string) {
+  const [row] = await tx
+    .select({ note: notes, role: memberships.role })
+    .from(notes)
+    .innerJoin(memberships, visibleTo(actorId, notes.householdId))
+    .where(and(eq(notes.id, noteId), isNull(notes.deletedAt), noteReadableBy(actorId)))
+    .for("update", { of: notes });
+  if (!row) throw ApiError.notFound("Note not found");
+  return row;
+}
+
+async function lockShoppingItem(tx: Tx, itemId: string, actorId: string) {
+  const [row] = await tx
+    .select({ item: shoppingItems })
+    .from(shoppingItems)
+    .innerJoin(memberships, visibleTo(actorId, shoppingItems.householdId))
+    .where(and(eq(shoppingItems.id, itemId), isNull(shoppingItems.deletedAt)))
+    .for("update", { of: shoppingItems });
+  if (!row) throw ApiError.notFound("Shopping item not found");
+  return row.item;
+}
+
+async function lockPoll(tx: Tx, pollId: string, actorId: string) {
+  const [row] = await tx
+    .select({ poll: polls, role: memberships.role })
+    .from(polls)
+    .innerJoin(memberships, visibleTo(actorId, polls.householdId))
+    .where(eq(polls.id, pollId))
+    .for("update", { of: polls });
+  if (!row) throw ApiError.notFound("Poll not found");
+  if (row.poll.closesAt && row.poll.closesAt <= new Date()) {
+    throw ApiError.conflict("This poll is closed", "POLL_CLOSED");
+  }
+  return row;
+}
+
+async function touchPoll(tx: Tx, poll: typeof polls.$inferSelect, closesAt = poll.closesAt) {
+  const [updated] = await tx
+    .update(polls)
+    .set({ closesAt, version: poll.version + 1, updatedAt: new Date() })
+    .where(eq(polls.id, poll.id))
+    .returning();
+  await recordChange(tx, "poll", updated);
+  return updated;
+}
+
+/** Adds options and votes to polls with two queries, however many polls there are. */
+export async function withOptions<T extends { id: string }>(ex: Executor, rows: T[]) {
+  if (rows.length === 0) return [];
+  const pollIds = rows.map((p) => p.id);
+  const options = await ex
+    .select()
+    .from(pollOptions)
+    .where(inArray(pollOptions.pollId, pollIds))
+    .orderBy(asc(pollOptions.createdAt), asc(pollOptions.id));
+  const votes = await ex
+    .select({ pollOptionId: pollVotes.pollOptionId, userId: pollVotes.userId, voterName: users.displayName })
+    .from(pollVotes)
+    .innerJoin(pollOptions, eq(pollVotes.pollOptionId, pollOptions.id))
+    .innerJoin(users, eq(pollVotes.userId, users.id))
+    .where(inArray(pollOptions.pollId, pollIds));
+
+  const votesByOption = Map.groupBy(votes, (v) => v.pollOptionId);
+  const optionsByPoll = Map.groupBy(options, (o) => o.pollId);
+  return rows.map((p) => ({
+    ...p,
+    options: (optionsByPoll.get(p.id) ?? []).map((o) => ({ ...o, votes: votesByOption.get(o.id) ?? [] })),
+  }));
+}
 
 export class HouseholdLifeService {
   // === NOTES ===
-  static async createNote(input: {
-    householdId: string;
-    authorId: string;
-    recipientId?: string;
-    title?: string;
-    body: string;
-    pinned?: boolean;
-    visibility?: "all" | "private";
-  }) {
-    const [note] = await db
-      .insert(notes)
-      .values({
-        householdId: input.householdId,
-        authorId: input.authorId,
-        recipientId: input.recipientId || null,
-        title: input.title,
-        body: input.body,
-        pinned: input.pinned || false,
-        visibility: input.recipientId ? "private" : input.visibility || "all",
-        version: 1,
-      })
-      .returning();
-
-    await db.insert(changeLog).values({
-      householdId: input.householdId,
-      entityType: "note",
-      entityId: note.id,
-      op: "upsert",
-      version: note.version,
+  static async createNote(
+    input: InHousehold<z.output<typeof schemas.createNote>> & { id?: string; authorId: string },
+    outerTx?: Tx
+  ) {
+    return inTx(outerTx, async (tx) => {
+      if (input.recipientId) await assertMembers(tx, input.householdId, [input.recipientId]);
+      const [note] = await tx
+        .insert(notes)
+        .values({ ...input, visibility: input.recipientId ? "private" : input.visibility })
+        .onConflictDoNothing()
+        .returning();
+      if (!note) {
+        const [existing] = await tx
+          .select()
+          .from(notes)
+          .where(
+            and(
+              eq(notes.id, input.id!),
+              eq(notes.householdId, input.householdId),
+              eq(notes.authorId, input.authorId)
+            )
+          );
+        if (!existing) throw ApiError.conflict("This id is already in use", "ID_TAKEN");
+        return existing;
+      }
+      await recordChange(tx, "note", note);
+      return note;
     });
-
-    return note;
   }
 
-  static async listNotes(householdId: string, currentUserId: string) {
-    // Security / privacy rule from Section 10: Private notes filtered server-side!
-    const rows = await db
+  static async listNotes(householdId: string, currentUserId: string, page: Page) {
+    return db
       .select({
         id: notes.id,
         title: notes.title,
@@ -70,64 +149,67 @@ export class HouseholdLifeService {
       })
       .from(notes)
       .innerJoin(users, eq(notes.authorId, users.id))
-      .where(
-        and(
-          eq(notes.householdId, householdId),
-          sql`${notes.deletedAt} IS NULL`,
-          or(
-            eq(notes.visibility, "all"),
-            eq(notes.authorId, currentUserId),
-            eq(notes.recipientId, currentUserId)
-          )
-        )
-      )
-      .orderBy(desc(notes.pinned), desc(notes.createdAt));
+      .where(and(eq(notes.householdId, householdId), isNull(notes.deletedAt), noteReadableBy(currentUserId)))
+      .orderBy(desc(notes.pinned), desc(notes.createdAt), desc(notes.id))
+      .limit(page.limit)
+      .offset(page.offset);
+  }
 
-    return rows;
+  static async updateNote(
+    noteId: string,
+    actorId: string,
+    data: z.output<typeof schemas.updateNote>,
+    outerTx?: Tx
+  ) {
+    return inTx(outerTx, async (tx) => {
+      const { note } = await lockNote(tx, noteId, actorId);
+      if (note.authorId !== actorId) {
+        throw ApiError.forbidden("Only the author can edit a note", "NOT_AUTHOR");
+      }
+      const { baseVersion, ...changes } = data;
+      assertVersion(note, baseVersion);
+      const [updated] = await tx
+        .update(notes)
+        .set({ ...changes, version: note.version + 1, updatedAt: new Date() })
+        .where(eq(notes.id, noteId))
+        .returning();
+      await recordChange(tx, "note", updated);
+      return updated;
+    });
   }
 
   static async markNoteAsRead(noteId: string, userId: string) {
-    await db
-      .insert(noteReads)
-      .values({ noteId, userId })
-      .onConflictDoNothing();
-
+    const [note] = await db
+      .select({ id: notes.id })
+      .from(notes)
+      .innerJoin(memberships, visibleTo(userId, notes.householdId))
+      .where(and(eq(notes.id, noteId), isNull(notes.deletedAt), noteReadableBy(userId)));
+    if (!note) throw ApiError.notFound("Note not found");
+    await db.insert(noteReads).values({ noteId, userId }).onConflictDoNothing();
     return { success: true };
   }
 
-  static async deleteNote(noteId: string, userId: string) {
-    const [existing] = await db.select().from(notes).where(eq(notes.id, noteId)).limit(1);
-    if (!existing || existing.deletedAt) {
-      throw ApiError.notFound("Note not found");
-    }
-
-    const [deleted] = await db
-      .update(notes)
-      .set({ deletedAt: new Date(), version: existing.version + 1 })
-      .where(eq(notes.id, noteId))
-      .returning();
-
-    await db.insert(changeLog).values({
-      householdId: existing.householdId,
-      entityType: "note",
-      entityId: noteId,
-      op: "delete",
-      version: deleted.version,
+  static async deleteNote(noteId: string, actorId: string, outerTx?: Tx, baseVersion?: number) {
+    return inTx(outerTx, async (tx) => {
+      const { note, role } = await lockNote(tx, noteId, actorId);
+      if (note.authorId !== actorId && role !== "admin") {
+        throw ApiError.forbidden("Only the author or an admin can delete a note", "NOT_AUTHOR");
+      }
+      assertVersion(note, baseVersion);
+      const [deleted] = await tx
+        .update(notes)
+        .set({ deletedAt: new Date(), version: note.version + 1, updatedAt: new Date() })
+        .where(eq(notes.id, noteId))
+        .returning();
+      await recordChange(tx, "note", deleted, "delete");
+      return deleted;
     });
-
-    return { success: true };
   }
 
   // === CHORES ===
-  static async createChore(input: {
-    householdId: string;
-    title: string;
-    description?: string;
-    rotationUserIds: string[];
-    frequency?: string;
-    firstDueOn?: Date | string;
-  }) {
-    return await db.transaction(async (tx) => {
+  static async createChore(input: InHousehold<z.output<typeof schemas.createChore>>) {
+    return db.transaction(async (tx) => {
+      await assertMembers(tx, input.householdId, input.rotationUserIds);
       const [chore] = await tx
         .insert(chores)
         .values({
@@ -135,49 +217,37 @@ export class HouseholdLifeService {
           title: input.title,
           description: input.description,
           rotationJson: input.rotationUserIds,
-          frequency: input.frequency || "weekly",
-          isActive: true,
-          version: 1,
+          frequency: input.frequency,
         })
         .returning();
-
-      // Create initial assignment if rotation is provided
-      if (input.rotationUserIds.length > 0) {
-        const dueDate = input.firstDueOn ? new Date(input.firstDueOn) : new Date();
-        if (!input.firstDueOn) {
-          dueDate.setDate(dueDate.getDate() + 7);
-        }
-
-        await tx.insert(choreAssignments).values({
+      const [assignment] = await tx
+        .insert(choreAssignments)
+        .values({
           choreId: chore.id,
           assigneeId: input.rotationUserIds[0],
-          dueOn: dueDate,
-          status: "pending",
-          version: 1,
-        });
-      }
-
-      await tx.insert(changeLog).values({
-        householdId: input.householdId,
-        entityType: "chore",
-        entityId: chore.id,
-        op: "upsert",
-        version: chore.version,
-      });
-
+          dueOn: input.firstDueOn
+            ? new Date(input.firstDueOn)
+            : nextOccurrence(CHORE_SCHEDULES[input.frequency], new Date()),
+        })
+        .returning();
+      await recordChange(tx, "chore", chore);
+      await recordChange(tx, "chore_assignment", { ...assignment, householdId: chore.householdId });
       return chore;
     });
   }
 
   static async listChores(householdId: string) {
-    return await db
+    return db
       .select()
       .from(chores)
-      .where(and(eq(chores.householdId, householdId), eq(chores.isActive, true)));
+      .where(and(eq(chores.householdId, householdId), eq(chores.isActive, true)))
+      .orderBy(asc(chores.createdAt));
   }
 
-  static async listChoreAssignments(householdId: string) {
-    const rows = await db
+  /** Open assignments first, soonest due first, then history with the latest first. */
+  static async listChoreAssignments(householdId: string, page: Page) {
+    const isDone = sql`${choreAssignments.status} <> 'pending'`;
+    return db
       .select({
         id: choreAssignments.id,
         choreId: chores.id,
@@ -193,106 +263,116 @@ export class HouseholdLifeService {
       .innerJoin(chores, eq(choreAssignments.choreId, chores.id))
       .innerJoin(users, eq(choreAssignments.assigneeId, users.id))
       .where(eq(chores.householdId, householdId))
-      .orderBy(choreAssignments.dueOn);
-
-    return rows;
+      .orderBy(
+        isDone,
+        sql`CASE WHEN ${isDone} THEN NULL ELSE ${choreAssignments.dueOn} END`,
+        desc(choreAssignments.dueOn),
+        choreAssignments.id
+      )
+      .limit(page.limit)
+      .offset(page.offset);
   }
 
+  /** Finishes an assignment and hands the chore to the next person in the rotation, exactly once. */
   static async updateChoreAssignment(
     assignmentId: string,
     status: "completed" | "skipped",
     actorId: string
   ) {
-    return await db.transaction(async (tx) => {
-      const [existing] = await tx
-        .select()
+    return db.transaction(async (tx) => {
+      const [row] = await tx
+        .select({ assignment: choreAssignments, chore: chores })
         .from(choreAssignments)
+        .innerJoin(chores, eq(choreAssignments.choreId, chores.id))
+        .innerJoin(memberships, visibleTo(actorId, chores.householdId))
         .where(eq(choreAssignments.id, assignmentId))
-        .limit(1);
+        .for("update", { of: choreAssignments });
+      if (!row) throw ApiError.notFound("Chore assignment not found");
 
-      if (!existing) {
-        throw ApiError.notFound("Chore assignment not found");
+      const { assignment, chore } = row;
+      if (assignment.status === status) return { assignment, next: null };
+      if (assignment.status !== "pending") {
+        throw ApiError.conflict(`This assignment is already ${assignment.status}`, "ASSIGNMENT_FINAL");
       }
 
+      const now = new Date();
       const [updated] = await tx
         .update(choreAssignments)
         .set({
           status,
-          completedAt: status === "completed" ? new Date() : null,
-          version: existing.version + 1,
-          updatedAt: new Date(),
+          completedAt: status === "completed" ? now : null,
+          version: assignment.version + 1,
+          updatedAt: now,
         })
         .where(eq(choreAssignments.id, assignmentId))
         .returning();
+      await recordChange(tx, "chore_assignment", { ...updated, householdId: chore.householdId });
 
-      // Advance rotation: create next assignment
-      const [chore] = await tx
-        .select()
-        .from(chores)
-        .where(eq(chores.id, existing.choreId))
-        .limit(1);
-
-      if (chore && chore.isActive && Array.isArray(chore.rotationJson)) {
-        const rotation = chore.rotationJson as string[];
-        const currentIndex = rotation.indexOf(existing.assigneeId);
-        const nextIndex = (currentIndex + 1) % rotation.length;
-        const nextAssigneeId = rotation[nextIndex];
-
-        const nextDue = new Date(existing.dueOn);
-        nextDue.setDate(nextDue.getDate() + 7);
-
-        await tx.insert(choreAssignments).values({
-          choreId: chore.id,
-          assigneeId: nextAssigneeId,
-          dueOn: nextDue,
-          status: "pending",
-          version: 1,
-        });
-      }
-
-      await tx.insert(changeLog).values({
-        householdId: chore.householdId,
-        entityType: "chore_assignment",
-        entityId: assignmentId,
-        op: "upsert",
-        version: updated.version,
-      });
-
-      return updated;
+      const next = chore.isActive ? await this.assignNext(tx, chore, assignment, now) : null;
+      return { assignment: updated, next };
     });
+  }
+
+  private static async assignNext(
+    tx: Tx,
+    chore: typeof chores.$inferSelect,
+    previous: typeof choreAssignments.$inferSelect,
+    now: Date
+  ) {
+    const rotation = (chore.rotationJson as string[] | null) ?? [];
+    const present = new Set(
+      (
+        await tx
+          .select({ userId: memberships.userId })
+          .from(memberships)
+          .where(and(eq(memberships.householdId, chore.householdId), ne(memberships.status, "left")))
+      ).map((m) => m.userId)
+    );
+    // indexOf is -1 for someone no longer in the list, which starts the rotation over.
+    const start = rotation.indexOf(previous.assigneeId) + 1;
+    const assigneeId = rotation
+      .map((_, i) => rotation[(start + i) % rotation.length])
+      .find((userId) => present.has(userId));
+    if (!assigneeId) return null;
+
+    const schedule = CHORE_SCHEDULES[chore.frequency] ?? CHORE_SCHEDULES.weekly;
+    let dueOn = nextOccurrence(schedule, previous.dueOn);
+    while (dueOn <= now) dueOn = nextOccurrence(schedule, dueOn); // finished late: skip missed dates
+
+    const [next] = await tx.insert(choreAssignments).values({ choreId: chore.id, assigneeId, dueOn }).returning();
+    await recordChange(tx, "chore_assignment", { ...next, householdId: chore.householdId });
+    return { ...next, choreTitle: chore.title };
   }
 
   // === SHOPPING ITEMS ===
-  static async addShoppingItem(input: {
-    householdId: string;
-    name: string;
-    qty?: string;
-    addedBy: string;
-  }) {
-    const [item] = await db
-      .insert(shoppingItems)
-      .values({
-        householdId: input.householdId,
-        name: input.name,
-        qty: input.qty || "1",
-        addedBy: input.addedBy,
-        version: 1,
-      })
-      .returning();
-
-    await db.insert(changeLog).values({
-      householdId: input.householdId,
-      entityType: "shopping_item",
-      entityId: item.id,
-      op: "upsert",
-      version: item.version,
+  static async addShoppingItem(
+    input: InHousehold<z.output<typeof schemas.createShoppingItem>> & { id?: string; addedBy: string },
+    outerTx?: Tx
+  ) {
+    return inTx(outerTx, async (tx) => {
+      const [item] = await tx.insert(shoppingItems).values(input).onConflictDoNothing().returning();
+      if (!item) {
+        const [existing] = await tx
+          .select()
+          .from(shoppingItems)
+          .where(
+            and(
+              eq(shoppingItems.id, input.id!),
+              eq(shoppingItems.householdId, input.householdId),
+              eq(shoppingItems.addedBy, input.addedBy)
+            )
+          );
+        if (!existing) throw ApiError.conflict("This id is already in use", "ID_TAKEN");
+        return existing;
+      }
+      await recordChange(tx, "shopping_item", item);
+      return item;
     });
-
-    return item;
   }
 
-  static async listShoppingItems(householdId: string) {
-    return await db
+  /** Items still to buy first, then the most recently bought. */
+  static async listShoppingItems(householdId: string, page: Page) {
+    return db
       .select({
         id: shoppingItems.id,
         name: shoppingItems.name,
@@ -306,108 +386,115 @@ export class HouseholdLifeService {
       })
       .from(shoppingItems)
       .innerJoin(users, eq(shoppingItems.addedBy, users.id))
-      .where(
-        and(
-          eq(shoppingItems.householdId, householdId),
-          sql`${shoppingItems.deletedAt} IS NULL`
-        )
-      )
-      .orderBy(shoppingItems.boughtAt, desc(shoppingItems.createdAt));
+      .where(and(eq(shoppingItems.householdId, householdId), isNull(shoppingItems.deletedAt)))
+      .orderBy(sql`${shoppingItems.boughtAt} DESC NULLS FIRST`, desc(shoppingItems.createdAt), shoppingItems.id)
+      .limit(page.limit)
+      .offset(page.offset);
   }
 
   static async updateShoppingItem(
     itemId: string,
-    data: { name?: string; qty?: string; isBought?: boolean; boughtBy?: string }
+    actorId: string,
+    data: z.output<typeof schemas.updateShoppingItem>,
+    outerTx?: Tx
   ) {
-    const [existing] = await db
-      .select()
-      .from(shoppingItems)
-      .where(eq(shoppingItems.id, itemId))
-      .limit(1);
+    return inTx(outerTx, async (tx) => {
+      const existing = await lockShoppingItem(tx, itemId, actorId);
+      const { baseVersion, isBought, ...changes } = data;
+      // Buying something always wins, even when made offline against an older version.
+      if (!isBought) assertVersion(existing, baseVersion);
 
-    if (!existing || existing.deletedAt) {
-      throw ApiError.notFound("Shopping item not found");
-    }
-
-    const updates: Record<string, unknown> = {
-      version: existing.version + 1,
-      updatedAt: new Date(),
-    };
-
-    if (data.name !== undefined) updates.name = data.name;
-    if (data.qty !== undefined) updates.qty = data.qty;
-    if (data.isBought !== undefined) {
-      updates.boughtBy = data.isBought ? data.boughtBy || null : null;
-      updates.boughtAt = data.isBought ? new Date() : null;
-    }
-
-    const [updated] = await db
-      .update(shoppingItems)
-      .set(updates)
-      .where(eq(shoppingItems.id, itemId))
-      .returning();
-
-    await db.insert(changeLog).values({
-      householdId: existing.householdId,
-      entityType: "shopping_item",
-      entityId: itemId,
-      op: "upsert",
-      version: updated.version,
+      const [updated] = await tx
+        .update(shoppingItems)
+        .set({
+          ...changes,
+          // Keep the first buyer if two people tick the same item.
+          ...(isBought === true && !existing.boughtAt && { boughtBy: actorId, boughtAt: new Date() }),
+          ...(isBought === false && { boughtBy: null, boughtAt: null }),
+          version: existing.version + 1,
+          updatedAt: new Date(),
+        })
+        .where(eq(shoppingItems.id, itemId))
+        .returning();
+      await recordChange(tx, "shopping_item", updated);
+      return updated;
     });
-
-    return updated;
   }
 
-  static async convertShoppingItemsToExpense(input: {
-    householdId: string;
-    itemIds: string[];
-    payerId: string;
-    amountMinor: bigint | number | string;
-    participantIds: string[];
-  }) {
-    // Spec feature: "Shopping list -> expense: Mark items bought, then one tap creates the expense"
-    return await db.transaction(async (tx) => {
-      // Create expense
-      const expense = await ExpenseService.createExpense({
-        householdId: input.householdId,
-        payerId: input.payerId,
-        createdBy: input.payerId,
-        title: "Groceries (Shopping list items)",
-        category: "groceries",
-        amountMinor: input.amountMinor,
-        splitMethod: "equal",
-        participants: input.participantIds.map((id) => ({ userId: id })),
-      });
+  static async deleteShoppingItem(itemId: string, actorId: string, outerTx?: Tx) {
+    return inTx(outerTx, async (tx) => {
+      const existing = await lockShoppingItem(tx, itemId, actorId);
+      const [deleted] = await tx
+        .update(shoppingItems)
+        .set({ deletedAt: new Date(), version: existing.version + 1, updatedAt: new Date() })
+        .where(eq(shoppingItems.id, itemId))
+        .returning();
+      await recordChange(tx, "shopping_item", deleted, "delete");
+      return deleted;
+    });
+  }
 
-      // Mark shopping items as bought and soft-delete/archive
-      for (const id of input.itemIds) {
-        await tx
-          .update(shoppingItems)
-          .set({
-            boughtBy: input.payerId,
-            boughtAt: new Date(),
-            deletedAt: new Date(),
-          })
-          .where(eq(shoppingItems.id, id));
+  /** Creates one expense for the items and takes them off the list, or does neither. */
+  static async convertShoppingItemsToExpense(
+    input: InHousehold<z.output<typeof schemas.convertShopping>> & { actorId: string },
+    outerTx?: Tx
+  ) {
+    const itemIds = [...new Set(input.itemIds)];
+    return inTx(outerTx, async (tx) => {
+      const items = await tx
+        .select()
+        .from(shoppingItems)
+        .where(
+          and(
+            inArray(shoppingItems.id, itemIds),
+            eq(shoppingItems.householdId, input.householdId),
+            isNull(shoppingItems.deletedAt)
+          )
+        )
+        .orderBy(shoppingItems.id) // a fixed lock order prevents deadlocks
+        .for("update");
+      if (items.length !== itemIds.length) {
+        throw ApiError.conflict("Some items are no longer on the list", "ITEMS_UNAVAILABLE");
       }
 
-      return expense;
+      const now = new Date();
+      const archived = await tx
+        .update(shoppingItems)
+        .set({
+          boughtBy: sql`coalesce(${shoppingItems.boughtBy}, ${input.payerId}::uuid)`,
+          boughtAt: sql`coalesce(${shoppingItems.boughtAt}, now())`,
+          deletedAt: now,
+          updatedAt: now,
+          version: sql`${shoppingItems.version} + 1`,
+        })
+        .where(inArray(shoppingItems.id, itemIds))
+        .returning();
+      for (const item of archived) await recordChange(tx, "shopping_item", item, "delete");
+
+      return ExpenseService.createExpense(
+        {
+          householdId: input.householdId,
+          payerId: input.payerId,
+          createdBy: input.actorId,
+          title: "Groceries (Shopping list items)",
+          category: "groceries",
+          amountMinor: input.amountMinor,
+          splitMethod: "equal",
+          participants: input.participantIds.map((userId) => ({
+            userId,
+            exactMinor: undefined,
+            percentage: undefined,
+            shares: undefined,
+          })),
+        },
+        tx
+      );
     });
   }
 
   // === POLLS ===
-  static async createPoll(input: {
-    householdId: string;
-    question: string;
-    createdBy: string;
-    options: string[];
-    closesAt?: Date | string;
-  }) {
-    if (!input.options || input.options.length < 2) {
-      throw ApiError.badRequest("Poll must have at least 2 options", "INVALID_OPTIONS");
-    }
-
-    return await db.transaction(async (tx) => {
+  static async createPoll(input: InHousehold<z.output<typeof schemas.createPoll>> & { createdBy: string }) {
+    return db.transaction(async (tx) => {
       const [poll] = await tx
         .insert(polls)
         .values({
@@ -415,137 +502,83 @@ export class HouseholdLifeService {
           question: input.question,
           createdBy: input.createdBy,
           closesAt: input.closesAt ? new Date(input.closesAt) : null,
-          version: 1,
         })
         .returning();
-
-      for (const optText of input.options) {
-        await tx.insert(pollOptions).values({
+      // Distinct timestamps keep the options in the order they were given.
+      const start = Date.now();
+      await tx.insert(pollOptions).values(
+        input.options.map((optionText, i) => ({
           pollId: poll.id,
-          optionText: optText,
-        });
-      }
-
-      await tx.insert(changeLog).values({
-        householdId: input.householdId,
-        entityType: "poll",
-        entityId: poll.id,
-        op: "upsert",
-        version: poll.version,
-      });
-
-      return poll;
+          optionText,
+          createdAt: new Date(start + i),
+        }))
+      );
+      await recordChange(tx, "poll", poll);
+      return (await withOptions(tx, [poll]))[0];
     });
   }
 
-  static async listPolls(householdId: string) {
-    const pollRows = await db
+  static async listPolls(householdId: string, page: Page) {
+    const rows = await db
       .select()
       .from(polls)
       .where(eq(polls.householdId, householdId))
-      .orderBy(desc(polls.createdAt));
-
-    const result = [];
-    for (const p of pollRows) {
-      const options = await db
-        .select()
-        .from(pollOptions)
-        .where(eq(pollOptions.pollId, p.id));
-
-      const votes = await db
-        .select({
-          pollOptionId: pollVotes.pollOptionId,
-          userId: pollVotes.userId,
-          voterName: users.displayName,
-        })
-        .from(pollVotes)
-        .innerJoin(users, eq(pollVotes.userId, users.id))
-        .where(
-          sql`${pollVotes.pollOptionId} IN (${sql.join(
-            options.map((o) => sql`${o.id}`),
-            sql`, `
-          )})`
-        );
-
-      result.push({
-        ...p,
-        options: options.map((opt) => ({
-          ...opt,
-          votes: votes.filter((v) => v.pollOptionId === opt.id),
-        })),
-      });
-    }
-
-    return result;
+      .orderBy(desc(polls.createdAt), desc(polls.id))
+      .limit(page.limit)
+      .offset(page.offset);
+    return withOptions(db, rows);
   }
 
-  static async votePoll(pollOptionId: string, userId: string) {
-    // Enforce 1 vote per user per poll
-    const [opt] = await db
-      .select({ pollId: pollOptions.pollId })
-      .from(pollOptions)
-      .where(eq(pollOptions.id, pollOptionId))
-      .limit(1);
-
-    if (!opt) {
-      throw ApiError.notFound("Poll option not found");
-    }
-
-    const pollOptionsForPoll = await db
-      .select({ id: pollOptions.id })
-      .from(pollOptions)
-      .where(eq(pollOptions.pollId, opt.pollId));
-
-    const optionIds = pollOptionsForPoll.map((o) => o.id);
-
-    // Remove any previous vote by this user on this poll
-    await db
-      .delete(pollVotes)
-      .where(
-        and(
-          eq(pollVotes.userId, userId),
-          sql`${pollVotes.pollOptionId} IN (${sql.join(optionIds.map(id => sql`${id}`), sql`, `)})`
-        )
-      );
-
-    // Cast new vote
-    await db.insert(pollVotes).values({
-      pollOptionId,
-      userId,
+  /** Casts or moves the user's vote. The poll row is locked, so each person has one vote. */
+  static async votePoll(pollId: string, pollOptionId: string, userId: string) {
+    return db.transaction(async (tx) => {
+      const { poll } = await lockPoll(tx, pollId, userId);
+      const optionIds = (
+        await tx.select({ id: pollOptions.id }).from(pollOptions).where(eq(pollOptions.pollId, pollId))
+      ).map((o) => o.id);
+      if (!optionIds.includes(pollOptionId)) {
+        throw ApiError.badRequest("That option is not part of this poll", "INVALID_OPTION");
+      }
+      await tx
+        .delete(pollVotes)
+        .where(and(eq(pollVotes.userId, userId), inArray(pollVotes.pollOptionId, optionIds)));
+      await tx.insert(pollVotes).values({ pollOptionId, userId });
+      await touchPoll(tx, poll);
+      return { success: true };
     });
+  }
 
-    return { success: true };
+  static async closePoll(pollId: string, actorId: string) {
+    return db.transaction(async (tx) => {
+      const { poll, role } = await lockPoll(tx, pollId, actorId);
+      if (poll.createdBy !== actorId && role !== "admin") {
+        throw ApiError.forbidden("Only the creator or an admin can close a poll", "NOT_AUTHOR");
+      }
+      return (await withOptions(tx, [await touchPoll(tx, poll, new Date())]))[0];
+    });
   }
 
   // === AWAY PERIODS ===
-  static async addAwayPeriod(input: {
-    householdId: string;
-    userId: string;
-    startsOn: Date | string;
-    endsOn: Date | string;
-  }) {
-    const starts = new Date(input.startsOn);
-    const ends = new Date(input.endsOn);
-
-    if (ends <= starts) {
+  static async addAwayPeriod(
+    input: InHousehold<z.output<typeof schemas.createAwayPeriod>> & { userId: string }
+  ) {
+    const startsOn = new Date(input.startsOn);
+    const endsOn = new Date(input.endsOn);
+    if (endsOn <= startsOn) {
       throw ApiError.badRequest("End date must be after start date", "INVALID_DATES");
     }
-
-    const [period] = await db
-      .insert(awayPeriods)
-      .values({
-        householdId: input.householdId,
-        userId: input.userId,
-        startsOn: starts,
-        endsOn: ends,
-      })
-      .returning();
-
-    return period;
+    return db.transaction(async (tx) => {
+      const [period] = await tx
+        .insert(awayPeriods)
+        .values({ householdId: input.householdId, userId: input.userId, startsOn, endsOn })
+        .returning();
+      await recordChange(tx, "away_period", period);
+      return period;
+    });
   }
 
-  static async listAwayPeriods(householdId: string) {
-    return await db
+  static async listAwayPeriods(householdId: string, page: Page) {
+    return db
       .select({
         id: awayPeriods.id,
         userId: awayPeriods.userId,
@@ -557,6 +590,8 @@ export class HouseholdLifeService {
       .from(awayPeriods)
       .innerJoin(users, eq(awayPeriods.userId, users.id))
       .where(eq(awayPeriods.householdId, householdId))
-      .orderBy(desc(awayPeriods.startsOn));
+      .orderBy(desc(awayPeriods.startsOn), awayPeriods.id)
+      .limit(page.limit)
+      .offset(page.offset);
   }
 }

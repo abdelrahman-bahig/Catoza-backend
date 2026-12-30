@@ -1,65 +1,58 @@
 import { Router } from "express";
-import { z } from "zod";
-import { SettlementService } from "../services/settlement.service.js";
+import { handle, idempotencyKey, uuidParams } from "../lib/http.js";
+import { createOnce } from "../lib/idempotency.js";
+import { requireHouseholdMember } from "../middleware/auth.js";
 import { validate } from "../middleware/validate.js";
-import { requireAuth, requireHouseholdMember } from "../middleware/auth.js";
+import * as schemas from "../schemas.js";
+import { Notifications } from "../services/notification.service.js";
+import { SettlementService } from "../services/settlement.service.js";
 
 export const settlementRouter = Router();
-
-settlementRouter.use(requireAuth);
-
-const createSettlementSchema = z.object({
-  fromUser: z.string().uuid(),
-  toUser: z.string().uuid(),
-  amountMinor: z.union([z.number(), z.string(), z.bigint()]),
-  currency: z.string().length(3).optional(),
-});
+uuidParams(settlementRouter, "householdId", "id");
 
 settlementRouter.post(
   "/households/:householdId/settlements",
-  requireHouseholdMember("householdId"),
-  validate({ body: createSettlementSchema }),
-  async (req, res, next) => {
-    try {
-      const settlement = await SettlementService.createSettlement({
-        ...req.body,
-        householdId: req.params.householdId as string,
-        createdBy: req.user!.id,
-      });
-      res.status(201).json(settlement);
-    } catch (error) {
-      next(error);
-    }
-  }
+  requireHouseholdMember(),
+  validate({ body: schemas.createSettlement }),
+  handle(async (req, res) => {
+    const createdBy = req.user!.id;
+    const input = { ...req.body, householdId: req.params.householdId as string, createdBy };
+    const { replayed, result } = await createOnce(createdBy, idempotencyKey(req), ["settlement", input], (tx) =>
+      SettlementService.createSettlement(input, tx)
+    );
+    if (!replayed) Notifications.settlement(result, createdBy);
+    res.status(201).json(result);
+  })
 );
 
 settlementRouter.get(
   "/households/:householdId/settlements",
-  requireHouseholdMember("householdId"),
-  async (req, res, next) => {
-    try {
-      const list = await SettlementService.listSettlements(req.params.householdId as string);
-      res.json(list);
-    } catch (error) {
-      next(error);
-    }
-  }
+  requireHouseholdMember(),
+  validate({ query: schemas.page }),
+  handle(async (req, res) =>
+    res.json(
+      await SettlementService.listSettlements(
+        req.params.householdId as string,
+        req.query as unknown as schemas.Page
+      )
+    )
+  )
 );
 
-settlementRouter.post("/settlements/:id/confirm", async (req, res, next) => {
-  try {
-    const updated = await SettlementService.confirmSettlement(req.params.id as string, req.user!.id);
-    res.json(updated);
-  } catch (error) {
-    next(error);
-  }
-});
+settlementRouter.post(
+  "/settlements/:id/confirm",
+  handle(async (req, res) => {
+    const settlement = await SettlementService.confirmSettlement(req.params.id as string, req.user!.id);
+    Notifications.settlement(settlement, req.user!.id);
+    res.json(settlement);
+  })
+);
 
-settlementRouter.post("/settlements/:id/reject", async (req, res, next) => {
-  try {
-    const updated = await SettlementService.rejectSettlement(req.params.id as string, req.user!.id);
-    res.json(updated);
-  } catch (error) {
-    next(error);
-  }
-});
+settlementRouter.post(
+  "/settlements/:id/reject",
+  handle(async (req, res) => {
+    const settlement = await SettlementService.rejectSettlement(req.params.id as string, req.user!.id);
+    Notifications.settlement(settlement, req.user!.id);
+    res.json(settlement);
+  })
+);

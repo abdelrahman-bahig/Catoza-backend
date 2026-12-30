@@ -1,28 +1,34 @@
 import { drizzle } from "drizzle-orm/node-postgres";
+import { attachDatabasePool } from "@vercel/functions";
 import pg from "pg";
 import * as schema from "./schema.js";
-import * as dotenv from "dotenv";
+import { intEnv, onVercel, requireEnv } from "../config.js";
+import { errorFields, log } from "../lib/log.js";
 
-dotenv.config();
+const connectionString = requireEnv("DATABASE_URL");
+const isLocal = /@(localhost|127\.0\.0\.1|\[::1\])[:/]/.test(connectionString);
 
-const connectionString =
-  process.env.DATABASE_URL ||
-  "postgres://postgres:postgres@localhost:5432/flatmates";
-
-// Single pooled client across serverless invocations
-const { Pool } = pg;
-
-export const pool = new Pool({
+export const pool = new pg.Pool({
   connectionString,
-  max: 10,
-  idleTimeoutMillis: 30000,
-  connectionTimeoutMillis: 5000,
-  ssl:
-    process.env.DATABASE_URL && !process.env.DATABASE_URL.includes("localhost")
-      ? { rejectUnauthorized: false }
-      : false,
+  // Each serverless instance has its own pool, so keep it small and let Neon's pooler fan in.
+  max: intEnv("DB_POOL_MAX", onVercel ? 4 : 10),
+  idleTimeoutMillis: onVercel ? 5_000 : 30_000,
+  connectionTimeoutMillis: 5_000,
+  ssl: isLocal ? false : { rejectUnauthorized: true },
 });
 
+// Without a listener, an idle connection dropped by the server would crash the process.
+pool.on("error", (err) => log("error", "idle database connection failed", errorFields(err)));
+if (onVercel) attachDatabasePool(pool);
+
 export const db = drizzle(pool, { schema });
+
+export type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
+export type Executor = typeof db | Tx;
+
+/** Joins the caller's transaction, or opens one. */
+export function inTx<T>(tx: Tx | undefined, fn: (tx: Tx) => Promise<T>): Promise<T> {
+  return tx ? fn(tx) : db.transaction(fn);
+}
 
 export * from "./schema.js";

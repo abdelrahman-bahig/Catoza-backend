@@ -1,181 +1,205 @@
+import { and, asc, desc, eq, gte, inArray, isNull, lt, ne } from "drizzle-orm";
 import {
   db,
+  Executor,
+  expenseComments,
+  expenseEvents,
   expenses,
   expenseShares,
-  expenseEvents,
-  expenseComments,
-  changeLog,
+  inTx,
+  memberships,
+  Tx,
   users,
 } from "../db/index.js";
-import { eq, and, desc, sql } from "drizzle-orm";
+import { calculateShares, CalculatedShare, ParticipantShareInput, SplitMethod } from "../domain/index.js";
 import { ApiError } from "../errors.js";
-import {
-  calculateShares,
-  ParticipantShareInput,
-  SplitMethod,
-} from "../domain/index.js";
+import { assertMembers, assertVersion, recordChange, resolveCurrency, roleIn, visibleTo } from "../lib/access.js";
+import { toJson } from "../lib/json.js";
+import { CreateExpense, ListExpenses, UpdateExpense } from "../schemas.js";
 
-export interface CreateExpenseInput {
-  householdId: string;
-  payerId: string;
-  createdBy: string;
-  title: string;
-  notes?: string;
-  amountMinor: bigint | number | string;
-  currency?: string;
-  category?: string;
-  expenseDate?: Date | string;
-  splitMethod: SplitMethod;
-  participants: ParticipantShareInput[];
-  receiptUrl?: string;
+type Expense = typeof expenses.$inferSelect;
+
+function shareRows(
+  expenseId: string,
+  method: SplitMethod,
+  shares: CalculatedShare[],
+  participants: ParticipantShareInput[]
+) {
+  const inputs = new Map(participants.map((p) => [p.userId, p]));
+  return shares.map((s) => {
+    const input = inputs.get(s.userId);
+    const splitValue =
+      method === "percentage" ? input?.percentage : method === "shares" ? input?.shares : undefined;
+    return { expenseId, userId: s.userId, shareMinor: s.shareMinor, splitValue: splitValue ?? null };
+  });
+}
+
+/** Loads an expense for changing it, locked so concurrent changes run one after another. */
+async function lockExpense(tx: Tx, expenseId: string, actorId: string): Promise<Expense> {
+  const [row] = await tx
+    .select({ expense: expenses })
+    .from(expenses)
+    .innerJoin(memberships, visibleTo(actorId, expenses.householdId))
+    .where(and(eq(expenses.id, expenseId), isNull(expenses.deletedAt)))
+    .for("update", { of: expenses });
+  if (!row) throw ApiError.notFound("Expense not found");
+  return row.expense;
+}
+
+/** A receipt already used by another household can't be attached, or its link would leak. */
+async function assertReceiptAvailable(ex: Executor, householdId: string, receiptUrl?: string | null) {
+  if (!receiptUrl) return;
+  const [other] = await ex
+    .select({ id: expenses.id })
+    .from(expenses)
+    .where(and(eq(expenses.receiptUrl, receiptUrl), ne(expenses.householdId, householdId)))
+    .limit(1);
+  if (other) throw ApiError.badRequest("This receipt cannot be used", "INVALID_RECEIPT");
+}
+
+async function setStatus(
+  tx: Tx,
+  expense: Expense,
+  actorId: string,
+  status: "active" | "cancelled" | "disputed",
+  event: "cancelled" | "disputed" | "resolved",
+  details?: Record<string, unknown>
+) {
+  const [updated] = await tx
+    .update(expenses)
+    .set({ status, version: expense.version + 1, updatedAt: new Date() })
+    .where(eq(expenses.id, expense.id))
+    .returning();
+  await tx.insert(expenseEvents).values({ expenseId: expense.id, type: event, actorId, diffJson: details });
+  await recordChange(tx, "expense", updated);
+  return updated;
 }
 
 export class ExpenseService {
-  static async createExpense(input: CreateExpenseInput) {
-    const totalAmount = BigInt(input.amountMinor);
-    const shares = calculateShares(totalAmount, input.splitMethod, input.participants);
+  static async createExpense(
+    input: CreateExpense & { id?: string; householdId: string; createdBy: string },
+    outerTx?: Tx
+  ) {
+    const shares = calculateShares(input.amountMinor, input.splitMethod, input.participants);
 
-    return await db.transaction(async (tx) => {
-      // 1. Insert expense
+    return inTx(outerTx, async (tx) => {
+      const currency = await resolveCurrency(tx, input.householdId, input.currency);
+      await assertMembers(tx, input.householdId, [
+        input.payerId,
+        ...input.participants.map((p) => p.userId),
+      ]);
+      await assertReceiptAvailable(tx, input.householdId, input.receiptUrl);
+
       const [expense] = await tx
         .insert(expenses)
         .values({
+          id: input.id,
           householdId: input.householdId,
           payerId: input.payerId,
           createdBy: input.createdBy,
           title: input.title,
           notes: input.notes,
-          amountMinor: totalAmount,
-          currency: input.currency || "EGP",
-          category: input.category || "general",
+          amountMinor: input.amountMinor,
+          currency,
+          category: input.category,
           expenseDate: input.expenseDate ? new Date(input.expenseDate) : new Date(),
           splitMethod: input.splitMethod,
-          status: "active",
-          version: 1,
           receiptUrl: input.receiptUrl,
         })
+        .onConflictDoNothing()
         .returning();
 
-      // 2. Insert shares
-      await tx.insert(expenseShares).values(
-        shares.map((s) => ({
-          expenseId: expense.id,
-          userId: s.userId,
-          shareMinor: s.shareMinor,
-          splitValue: input.participants.find((p) => p.userId === s.userId)?.shares || null,
-        }))
-      );
+      if (!expense) {
+        // Only possible with a client-chosen id: the client is retrying its own create.
+        const [existing] = await tx
+          .select()
+          .from(expenses)
+          .where(
+            and(
+              eq(expenses.id, input.id!),
+              eq(expenses.householdId, input.householdId),
+              eq(expenses.createdBy, input.createdBy)
+            )
+          );
+        if (!existing) throw ApiError.conflict("This id is already in use", "ID_TAKEN");
+        return (await withShares(tx, [existing]))[0];
+      }
 
-      // 3. Append to audit trail
+      await tx
+        .insert(expenseShares)
+        .values(shareRows(expense.id, input.splitMethod, shares, input.participants));
       await tx.insert(expenseEvents).values({
         expenseId: expense.id,
         type: "created",
         actorId: input.createdBy,
-        diffJson: {
+        diffJson: toJson({
           title: expense.title,
-          amountMinor: expense.amountMinor.toString(),
+          amountMinor: expense.amountMinor,
           splitMethod: expense.splitMethod,
-          shares: shares.map((s) => ({
-            userId: s.userId,
-            shareMinor: s.shareMinor.toString(),
-          })),
-        },
+          shares,
+        }),
       });
-
-      // 4. Append to change_log
-      await tx.insert(changeLog).values({
-        householdId: input.householdId,
-        entityType: "expense",
-        entityId: expense.id,
-        op: "upsert",
-        version: expense.version,
-      });
-
-      return {
-        ...expense,
-        shares,
-      };
+      await recordChange(tx, "expense", expense);
+      return { ...expense, shares };
     });
   }
 
-  static async getExpense(expenseId: string) {
-    const [expense] = await db
-      .select()
+  static async getExpense(expenseId: string, actorId: string) {
+    const [row] = await db
+      .select({ expense: expenses })
       .from(expenses)
-      .where(eq(expenses.id, expenseId))
-      .limit(1);
+      .innerJoin(memberships, visibleTo(actorId, expenses.householdId))
+      .where(and(eq(expenses.id, expenseId), isNull(expenses.deletedAt)));
+    if (!row) throw ApiError.notFound("Expense not found");
 
-    if (!expense || expense.deletedAt) {
-      throw ApiError.notFound("Expense not found");
-    }
+    const [shares, events, comments] = await Promise.all([
+      db
+        .select({
+          userId: expenseShares.userId,
+          shareMinor: expenseShares.shareMinor,
+          splitValue: expenseShares.splitValue,
+          displayName: users.displayName,
+          avatarUrl: users.avatarUrl,
+        })
+        .from(expenseShares)
+        .innerJoin(users, eq(expenseShares.userId, users.id))
+        .where(eq(expenseShares.expenseId, expenseId)),
+      db
+        .select({
+          id: expenseEvents.id,
+          type: expenseEvents.type,
+          actorId: expenseEvents.actorId,
+          actorName: users.displayName,
+          diffJson: expenseEvents.diffJson,
+          createdAt: expenseEvents.createdAt,
+        })
+        .from(expenseEvents)
+        .innerJoin(users, eq(expenseEvents.actorId, users.id))
+        .where(eq(expenseEvents.expenseId, expenseId))
+        .orderBy(desc(expenseEvents.createdAt)),
+      db
+        .select({
+          id: expenseComments.id,
+          body: expenseComments.body,
+          createdAt: expenseComments.createdAt,
+          authorId: expenseComments.authorId,
+          authorName: users.displayName,
+          authorAvatar: users.avatarUrl,
+        })
+        .from(expenseComments)
+        .innerJoin(users, eq(expenseComments.authorId, users.id))
+        .where(and(eq(expenseComments.expenseId, expenseId), isNull(expenseComments.deletedAt)))
+        .orderBy(asc(expenseComments.createdAt)),
+    ]);
 
-    const shares = await db
-      .select({
-        userId: expenseShares.userId,
-        shareMinor: expenseShares.shareMinor,
-        displayName: users.displayName,
-        avatarUrl: users.avatarUrl,
-      })
-      .from(expenseShares)
-      .innerJoin(users, eq(expenseShares.userId, users.id))
-      .where(eq(expenseShares.expenseId, expenseId));
-
-    const events = await db
-      .select({
-        id: expenseEvents.id,
-        type: expenseEvents.type,
-        actorId: expenseEvents.actorId,
-        actorName: users.displayName,
-        diffJson: expenseEvents.diffJson,
-        createdAt: expenseEvents.createdAt,
-      })
-      .from(expenseEvents)
-      .innerJoin(users, eq(expenseEvents.actorId, users.id))
-      .where(eq(expenseEvents.expenseId, expenseId))
-      .orderBy(desc(expenseEvents.createdAt));
-
-    const comments = await db
-      .select({
-        id: expenseComments.id,
-        body: expenseComments.body,
-        createdAt: expenseComments.createdAt,
-        authorId: expenseComments.authorId,
-        authorName: users.displayName,
-        authorAvatar: users.avatarUrl,
-      })
-      .from(expenseComments)
-      .innerJoin(users, eq(expenseComments.authorId, users.id))
-      .where(
-        and(
-          eq(expenseComments.expenseId, expenseId),
-          sql`${expenseComments.deletedAt} IS NULL`
-        )
-      )
-      .orderBy(expenseComments.createdAt);
-
-    return {
-      ...expense,
-      shares,
-      events,
-      comments,
-    };
+    return { ...row.expense, shares, events, comments };
   }
 
-  static async listExpenses(
-    householdId: string,
-    options: {
-      category?: string;
-      status?: "active" | "cancelled" | "disputed";
-      limit?: number;
-      offset?: number;
-    } = {}
-  ) {
-    const limit = options.limit || 50;
-    const offset = options.offset || 0;
-
-    const query = db
+  static async listExpenses(householdId: string, filters: ListExpenses) {
+    const rows = await db
       .select({
         id: expenses.id,
+        householdId: expenses.householdId,
         title: expenses.title,
         amountMinor: expenses.amountMinor,
         currency: expenses.currency,
@@ -194,224 +218,168 @@ export class ExpenseService {
       .where(
         and(
           eq(expenses.householdId, householdId),
-          sql`${expenses.deletedAt} IS NULL`,
-          options.category ? eq(expenses.category, options.category) : undefined,
-          options.status ? eq(expenses.status, options.status) : undefined
+          isNull(expenses.deletedAt),
+          filters.category ? eq(expenses.category, filters.category) : undefined,
+          filters.status ? eq(expenses.status, filters.status) : undefined,
+          filters.from ? gte(expenses.expenseDate, new Date(filters.from)) : undefined,
+          filters.to ? lt(expenses.expenseDate, new Date(filters.to)) : undefined
         )
       )
-      .orderBy(desc(expenses.expenseDate))
-      .limit(limit)
-      .offset(offset);
-
-    return await query;
+      // The id breaks ties so pages never repeat or skip a row.
+      .orderBy(desc(expenses.expenseDate), desc(expenses.id))
+      .limit(filters.limit)
+      .offset(filters.offset);
+    return withShares(db, rows);
   }
 
-  static async updateExpense(
-    expenseId: string,
-    actorId: string,
-    data: {
-      title?: string;
-      notes?: string;
-      amountMinor?: bigint | number | string;
-      category?: string;
-      expenseDate?: Date | string;
-      splitMethod?: SplitMethod;
-      participants?: ParticipantShareInput[];
-      receiptUrl?: string;
-      baseVersion: number;
-    }
-  ) {
-    return await db.transaction(async (tx) => {
-      const [existing] = await tx
+  static async updateExpense(expenseId: string, actorId: string, data: UpdateExpense, outerTx?: Tx) {
+    return inTx(outerTx, async (tx) => {
+      const existing = await lockExpense(tx, expenseId, actorId);
+      assertVersion(existing, data.baseVersion);
+      if (existing.status === "cancelled") {
+        throw ApiError.conflict("A cancelled expense cannot be edited", "EXPENSE_CANCELLED");
+      }
+
+      const currentShares = await tx
         .select()
-        .from(expenses)
-        .where(eq(expenses.id, expenseId))
-        .limit(1);
+        .from(expenseShares)
+        .where(eq(expenseShares.expenseId, expenseId));
 
-      if (!existing || existing.deletedAt) {
-        throw ApiError.notFound("Expense not found");
+      // People who have since left may stay on an expense they were already part of.
+      await assertMembers(
+        tx,
+        existing.householdId,
+        [...(data.payerId ? [data.payerId] : []), ...(data.participants ?? []).map((p) => p.userId)],
+        { alsoAllowed: [existing.payerId, ...currentShares.map((s) => s.userId)] }
+      );
+      if (data.receiptUrl !== existing.receiptUrl) {
+        await assertReceiptAvailable(tx, existing.householdId, data.receiptUrl);
       }
 
-      // Concurrency check
-      if (existing.version !== data.baseVersion) {
-        throw ApiError.conflict(
-          `Version conflict: existing version is ${existing.version}, base was ${data.baseVersion}`,
-          "VERSION_CONFLICT",
-          { currentVersion: existing.version }
-        );
-      }
-
-      const newAmount = data.amountMinor !== undefined ? BigInt(data.amountMinor) : existing.amountMinor;
-      const newMethod = data.splitMethod || (existing.splitMethod as SplitMethod);
-
-      const updatedFields: Record<string, unknown> = {
-        version: existing.version + 1,
-        updatedAt: new Date(),
-      };
-
-      if (data.title !== undefined) updatedFields.title = data.title;
-      if (data.notes !== undefined) updatedFields.notes = data.notes;
-      if (data.amountMinor !== undefined) updatedFields.amountMinor = newAmount;
-      if (data.category !== undefined) updatedFields.category = data.category;
-      if (data.expenseDate !== undefined) updatedFields.expenseDate = new Date(data.expenseDate);
-      if (data.splitMethod !== undefined) updatedFields.splitMethod = newMethod;
-      if (data.receiptUrl !== undefined) updatedFields.receiptUrl = data.receiptUrl;
+      const { baseVersion: _base, participants, expenseDate, ...fields } = data;
+      const changes = Object.fromEntries(
+        Object.entries({ ...fields, expenseDate: expenseDate && new Date(expenseDate) }).filter(
+          ([, value]) => value !== undefined
+        )
+      ) as Partial<Expense>;
 
       const [updated] = await tx
         .update(expenses)
-        .set(updatedFields)
+        .set({ ...changes, version: existing.version + 1, updatedAt: new Date() })
         .where(eq(expenses.id, expenseId))
         .returning();
 
-      // Recalculate shares if amount, splitMethod, or participants changed
-      if (data.participants || data.amountMinor !== undefined || data.splitMethod !== undefined) {
-        let participantsToUse: ParticipantShareInput[] = data.participants || [];
-
-        if (!data.participants) {
-          const currentShares = await tx
-            .select()
-            .from(expenseShares)
-            .where(eq(expenseShares.expenseId, expenseId));
-
-          participantsToUse = currentShares.map((s) => ({
-            userId: s.userId,
-            shares: s.splitValue ? Number(s.splitValue) : undefined,
-          }));
+      let newShares: CalculatedShare[] | undefined;
+      if (participants || data.amountMinor !== undefined || data.splitMethod !== undefined) {
+        const method = updated.splitMethod as SplitMethod;
+        if (!participants && method !== "equal" && (method === "exact" || method !== existing.splitMethod)) {
+          throw ApiError.badRequest(
+            `Send participants when changing a "${method}" split`,
+            "PARTICIPANTS_REQUIRED"
+          );
         }
-
-        const newShares = calculateShares(newAmount, newMethod, participantsToUse);
-
-        // Delete existing and reinsert
-        await tx.delete(expenseShares).where(eq(expenseShares.expenseId, expenseId));
-        await tx.insert(expenseShares).values(
-          newShares.map((s) => ({
-            expenseId,
+        const inputs: ParticipantShareInput[] =
+          participants ??
+          currentShares.map((s) => ({
             userId: s.userId,
-            shareMinor: s.shareMinor,
-            splitValue: participantsToUse.find((p) => p.userId === s.userId)?.shares || null,
-          }))
-        );
+            percentage: method === "percentage" ? (s.splitValue ?? undefined) : undefined,
+            shares: method === "shares" ? (s.splitValue ?? undefined) : undefined,
+          }));
+        newShares = calculateShares(updated.amountMinor, method, inputs);
+        await tx.delete(expenseShares).where(eq(expenseShares.expenseId, expenseId));
+        await tx.insert(expenseShares).values(shareRows(expenseId, method, newShares, inputs));
       }
 
-      // Record audit diff
       await tx.insert(expenseEvents).values({
         expenseId,
         type: "edited",
         actorId,
-        diffJson: {
+        diffJson: toJson({
           previousVersion: existing.version,
-          changes: data,
-        },
+          changes: { ...changes, ...(newShares && { shares: newShares }) },
+          previous: Object.fromEntries(
+            Object.keys(changes).map((key) => [key, existing[key as keyof Expense]])
+          ),
+        }),
       });
+      await recordChange(tx, "expense", updated);
 
-      // Append to change_log
-      await tx.insert(changeLog).values({
-        householdId: existing.householdId,
-        entityType: "expense",
-        entityId: expenseId,
-        op: "upsert",
-        version: updated.version,
-      });
-
-      return updated;
+      return {
+        ...updated,
+        shares: newShares ?? currentShares.map(({ userId, shareMinor }) => ({ userId, shareMinor })),
+      };
     });
   }
 
-  static async cancelExpense(expenseId: string, actorId: string) {
-    return await db.transaction(async (tx) => {
-      const [existing] = await tx
-        .select()
-        .from(expenses)
-        .where(eq(expenses.id, expenseId))
-        .limit(1);
-
-      if (!existing || existing.deletedAt) {
-        throw ApiError.notFound("Expense not found");
-      }
-
-      if (existing.status === "cancelled") {
-        return existing;
-      }
-
-      const [updated] = await tx
-        .update(expenses)
-        .set({
-          status: "cancelled",
-          version: existing.version + 1,
-          updatedAt: new Date(),
-        })
-        .where(eq(expenses.id, expenseId))
-        .returning();
-
-      await tx.insert(expenseEvents).values({
-        expenseId,
-        type: "cancelled",
-        actorId,
-      });
-
-      await tx.insert(changeLog).values({
-        householdId: existing.householdId,
-        entityType: "expense",
-        entityId: expenseId,
-        op: "upsert",
-        version: updated.version,
-      });
-
-      return updated;
+  static async cancelExpense(expenseId: string, actorId: string, outerTx?: Tx, baseVersion?: number) {
+    return inTx(outerTx, async (tx) => {
+      const existing = await lockExpense(tx, expenseId, actorId);
+      if (existing.status === "cancelled") return existing;
+      assertVersion(existing, baseVersion);
+      return setStatus(tx, existing, actorId, "cancelled", "cancelled");
     });
   }
 
   static async disputeExpense(expenseId: string, actorId: string, reason?: string) {
-    return await db.transaction(async (tx) => {
-      const [existing] = await tx
-        .select()
-        .from(expenses)
-        .where(eq(expenses.id, expenseId))
-        .limit(1);
-
-      if (!existing || existing.deletedAt) {
-        throw ApiError.notFound("Expense not found");
+    return db.transaction(async (tx) => {
+      const existing = await lockExpense(tx, expenseId, actorId);
+      if (existing.status === "disputed") return existing;
+      if (existing.status !== "active") {
+        throw ApiError.conflict("Only an active expense can be disputed", "INVALID_STATUS");
       }
+      return setStatus(tx, existing, actorId, "disputed", "disputed", { reason });
+    });
+  }
 
-      const [updated] = await tx
-        .update(expenses)
-        .set({
-          status: "disputed",
-          version: existing.version + 1,
-          updatedAt: new Date(),
-        })
-        .where(eq(expenses.id, expenseId))
-        .returning();
-
-      await tx.insert(expenseEvents).values({
-        expenseId,
-        type: "disputed",
-        actorId,
-        diffJson: { reason },
-      });
-
-      await tx.insert(changeLog).values({
-        householdId: existing.householdId,
-        entityType: "expense",
-        entityId: expenseId,
-        op: "upsert",
-        version: updated.version,
-      });
-
-      return updated;
+  /** Puts a disputed expense back into the balances. Up to whoever raised the dispute, or an admin. */
+  static async resolveDispute(expenseId: string, actorId: string, note?: string) {
+    return db.transaction(async (tx) => {
+      const existing = await lockExpense(tx, expenseId, actorId);
+      if (existing.status !== "disputed") {
+        throw ApiError.conflict("This expense is not disputed", "INVALID_STATUS");
+      }
+      const [dispute] = await tx
+        .select({ actorId: expenseEvents.actorId })
+        .from(expenseEvents)
+        .where(and(eq(expenseEvents.expenseId, expenseId), eq(expenseEvents.type, "disputed")))
+        .orderBy(desc(expenseEvents.createdAt))
+        .limit(1);
+      const role = await roleIn(tx, existing.householdId, actorId);
+      if (dispute?.actorId !== actorId && role !== "admin") {
+        throw ApiError.forbidden(
+          "Only the person who raised the dispute or an admin can resolve it",
+          "CANNOT_RESOLVE"
+        );
+      }
+      return setStatus(tx, existing, actorId, "active", "resolved", { note });
     });
   }
 
   static async addComment(expenseId: string, authorId: string, body: string) {
-    const [comment] = await db
-      .insert(expenseComments)
-      .values({
-        expenseId,
-        authorId,
-        body,
-      })
-      .returning();
+    const [visible] = await db
+      .select({ id: expenses.id })
+      .from(expenses)
+      .innerJoin(memberships, visibleTo(authorId, expenses.householdId))
+      .where(and(eq(expenses.id, expenseId), isNull(expenses.deletedAt)));
+    if (!visible) throw ApiError.notFound("Expense not found");
 
+    const [comment] = await db.insert(expenseComments).values({ expenseId, authorId, body }).returning();
     return comment;
   }
+}
+
+/** Adds each expense's shares with a single extra query. */
+export async function withShares<T extends { id: string }>(ex: Executor, rows: T[]) {
+  if (rows.length === 0) return [];
+  const shares = await ex
+    .select({
+      expenseId: expenseShares.expenseId,
+      userId: expenseShares.userId,
+      shareMinor: expenseShares.shareMinor,
+    })
+    .from(expenseShares)
+    .where(inArray(expenseShares.expenseId, rows.map((r) => r.id)));
+  const byExpense = new Map<string, CalculatedShare[]>(rows.map((r) => [r.id, []]));
+  for (const { expenseId, ...share } of shares) byExpense.get(expenseId)!.push(share);
+  return rows.map((r) => ({ ...r, shares: byExpense.get(r.id)! }));
 }

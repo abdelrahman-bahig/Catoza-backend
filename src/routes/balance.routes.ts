@@ -1,33 +1,21 @@
 import { Router } from "express";
+import { handle, uuidParams } from "../lib/http.js";
+import { requireHouseholdMember } from "../middleware/auth.js";
 import { BalanceService } from "../services/balance.service.js";
-import { requireAuth, requireHouseholdMember } from "../middleware/auth.js";
 
 export const balanceRouter = Router();
-
-balanceRouter.use(requireAuth);
+uuidParams(balanceRouter, "householdId");
 
 balanceRouter.get(
   "/households/:householdId/balances",
-  requireHouseholdMember("householdId"),
-  async (req, res, next) => {
-    try {
-      const data = await BalanceService.getBalances(req.params.householdId as string);
-      res.json(data);
-    } catch (error) {
-      next(error);
-    }
-  }
+  requireHouseholdMember(),
+  handle(async (req, res) => res.json(await BalanceService.getBalances(req.params.householdId as string)))
 );
 
 balanceRouter.get(
   "/households/:householdId/balances/suggestions",
-  requireHouseholdMember("householdId"),
-  async (req, res, next) => {
-    try {
-      const data = await BalanceService.getBalances(req.params.householdId as string);
-      res.json(data.suggestions);
-    } catch (error) {
-      next(error);
-    }
-  }
+  requireHouseholdMember(),
+  handle(async (req, res) =>
+    res.json((await BalanceService.getBalances(req.params.householdId as string)).suggestions)
+  )
 );

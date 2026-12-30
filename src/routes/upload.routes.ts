@@ -1,128 +1,76 @@
 import { Router } from "express";
-import path from "path";
 import fs from "fs";
+import { pipeline } from "stream/promises";
 import { z } from "zod";
+import { ApiError } from "../errors.js";
+import { handle } from "../lib/http.js";
+import { isValidReceiptLink } from "../lib/receipt-links.js";
 import { requireAuth } from "../middleware/auth.js";
 import { validate } from "../middleware/validate.js";
-import { UploadService } from "../services/upload.service.js";
-import { ApiError } from "../errors.js";
+import { contentTypeOf, localUploadPath, UploadService, UploadType } from "../services/upload.service.js";
 
 export const uploadRouter = Router();
 
+const imageType = z.enum(["image/jpeg", "image/png", "image/webp"]);
+const filename = z.string().max(255).optional();
+
 const metadataSchema = z.object({
-  filename: z.string().optional(),
+  filename,
   contentType: z.string().optional(),
-  sizeBytes: z.number().int().positive().optional(),
+  sizeBytes: z.number().int().positive(),
 });
 
 const directUploadSchema = z.object({
   imageBase64: z.string().min(10, "Base64 image data is required"),
   type: z.enum(["receipts", "avatars"]).default("receipts"),
-  filename: z.string().optional(),
-  contentType: z.enum(["image/jpeg", "image/png", "image/webp"]).optional(),
+  filename,
+  contentType: imageType.optional(),
 });
 
-// Require authentication for upload mutation endpoints
-uploadRouter.use("/receipt", requireAuth);
-uploadRouter.use("/avatar", requireAuth);
-uploadRouter.use("/direct", requireAuth);
+/** Returns a pre-signed R2 upload URL. */
+const signUpload = (type: UploadType) =>
+  handle(async (req, res) => res.json(await UploadService.getUploadMetadata({ ...req.body, type })));
 
-/**
- * POST /api/v1/uploads/receipt
- * Returns pre-signed Cloudflare R2 target URL or endpoint for receipt photo upload.
- */
-uploadRouter.post(
-  "/receipt",
-  validate({ body: metadataSchema }),
-  async (req, res, next) => {
-    try {
-      const meta = await UploadService.getUploadMetadata({
-        type: "receipts",
-        filename: req.body.filename,
-        contentType: req.body.contentType,
-        sizeBytes: req.body.sizeBytes,
-      });
-      res.json(meta);
-    } catch (error) {
-      next(error);
-    }
-  }
-);
+uploadRouter.post("/receipt", requireAuth, validate({ body: metadataSchema }), signUpload("receipts"));
+uploadRouter.post("/avatar", requireAuth, validate({ body: metadataSchema }), signUpload("avatars"));
 
-/**
- * POST /api/v1/uploads/avatar
- * Returns pre-signed Cloudflare R2 target URL or endpoint for user profile photo upload.
- */
-uploadRouter.post(
-  "/avatar",
-  validate({ body: metadataSchema }),
-  async (req, res, next) => {
-    try {
-      const meta = await UploadService.getUploadMetadata({
-        type: "avatars",
-        filename: req.body.filename,
-        contentType: req.body.contentType,
-        sizeBytes: req.body.sizeBytes,
-      });
-      res.json(meta);
-    } catch (error) {
-      next(error);
-    }
-  }
-);
-
-/**
- * POST /api/v1/uploads/direct
- * Directly accepts a base64 encoded photo (under 500 KB) captured by camera or picker.
- * Saves to Cloudflare R2 (in prod) or local disk (in dev fallback) and returns the public URL.
- */
+/** Accepts a base64 photo and stores it. */
 uploadRouter.post(
   "/direct",
+  requireAuth,
   validate({ body: directUploadSchema }),
-  async (req, res, next) => {
-    try {
-      const result = await UploadService.saveImage({
-        base64Data: req.body.imageBase64,
-        type: req.body.type,
-        filename: req.body.filename,
-        contentType: req.body.contentType,
-      });
-      res.status(201).json(result);
-    } catch (error) {
-      next(error);
-    }
-  }
+  handle(async (req, res) => {
+    const { imageBase64, ...options } = req.body;
+    res.status(201).json(await UploadService.saveImage({ ...options, base64Data: imageBase64 }));
+  })
 );
 
-/**
- * GET /api/v1/uploads/:type/:filename
- * Serves stored images from local disk or Cloudflare R2.
- */
-uploadRouter.get("/:type/:filename", async (req, res, next) => {
-  try {
-    const { type, filename } = req.params;
-    if (type !== "receipts" && type !== "avatars") {
-      throw ApiError.notFound("Folder not found");
+/** Serves stored images. Avatars are public; receipts need the signed link from an API response. */
+uploadRouter.get(
+  "/:type/:filename",
+  handle(async (req, res) => {
+    const { type, filename } = req.params as { type: string; filename: string };
+    if ((type !== "receipts" && type !== "avatars") || !/^[A-Za-z0-9._-]+$/.test(filename)) {
+      throw ApiError.notFound("File not found");
+    }
+    if (type === "receipts" && !isValidReceiptLink(filename, req.query.exp, req.query.sig)) {
+      throw ApiError.forbidden("This link is invalid or has expired", "INVALID_LINK");
     }
 
-    const safeFilename = path.basename(filename);
-    const localFilePath = path.join(process.cwd(), "uploads", type, safeFilename);
-
-    if (fs.existsSync(localFilePath)) {
-      return res.sendFile(localFilePath);
+    const fileKey = `${type}/${filename}`;
+    if (type === "receipts") {
+      const downloadUrl = await UploadService.getDownloadUrl(fileKey);
+      if (downloadUrl) return res.redirect(302, downloadUrl);
     }
 
-    const fileKey = `${type}/${safeFilename}`;
-    const r2File = await UploadService.getFile(fileKey);
-    if (r2File && r2File.stream) {
-      if (r2File.contentType) res.setHeader("Content-Type", r2File.contentType);
-      if (r2File.contentLength) res.setHeader("Content-Length", r2File.contentLength);
-      res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
-      return (r2File.stream as any).pipe(res);
-    }
+    const cacheControl = type === "avatars" ? "public, max-age=31536000, immutable" : "private, no-store";
+    const stored = await UploadService.getFile(fileKey);
+    const localPath = localUploadPath(fileKey);
+    if (!stored && !fs.existsSync(localPath)) throw ApiError.notFound("File not found");
 
-    throw ApiError.notFound("File not found");
-  } catch (error) {
-    next(error);
-  }
-});
+    res.setHeader("Cache-Control", cacheControl);
+    res.setHeader("Content-Type", contentTypeOf(filename));
+    if (stored?.contentLength) res.setHeader("Content-Length", stored.contentLength);
+    await pipeline(stored?.stream ?? fs.createReadStream(localPath), res);
+  })
+);

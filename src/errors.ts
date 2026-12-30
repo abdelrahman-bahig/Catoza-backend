@@ -1,5 +1,7 @@
 import { Request, Response, NextFunction } from "express";
-import { ZodError } from "zod";
+import { z, ZodError } from "zod";
+import { DomainError } from "./domain/index.js";
+import { errorFields, log } from "./lib/log.js";
 
 export class ApiError extends Error {
   constructor(
@@ -37,31 +39,40 @@ export class ApiError extends Error {
   }
 }
 
-export function errorHandler(
-  err: Error,
-  _req: Request,
-  res: Response,
-  _next: NextFunction
-) {
-  if (err instanceof ApiError) {
-    return res.status(err.statusCode).json({
-      code: err.code,
-      message: err.message,
-      details: err.details,
-    });
-  }
-
+/** Maps anything thrown while handling a request to a client-safe error, or null if unexpected. */
+export function toApiError(err: unknown): ApiError | null {
+  if (err instanceof ApiError) return err;
+  if (err instanceof DomainError) return ApiError.badRequest(err.message, err.code);
   if (err instanceof ZodError) {
-    return res.status(400).json({
-      code: "VALIDATION_ERROR",
-      message: "Invalid input data",
-      details: err.flatten(),
+    return ApiError.badRequest("Invalid input data", "VALIDATION_ERROR", z.flattenError(err));
+  }
+  // Raised by express.json() for malformed or oversized bodies.
+  const http = err as { type?: string; status?: number };
+  if (http?.type === "entity.too.large") {
+    return new ApiError(413, "PAYLOAD_TOO_LARGE", "Request body is too large");
+  }
+  if (typeof http?.type === "string" && http.status && http.status >= 400 && http.status < 500) {
+    return new ApiError(http.status, "BAD_REQUEST", "Malformed request body");
+  }
+  return null;
+}
+
+export function errorHandler(err: unknown, req: Request, res: Response, next: NextFunction) {
+  if (res.headersSent) return next(err);
+
+  const known = toApiError(err);
+  if (known) {
+    return res.status(known.statusCode).json({
+      code: known.code,
+      message: known.message,
+      details: known.details,
     });
   }
 
-  console.error("Unhandled error:", err);
+  log("error", "unhandled error", { requestId: req.id, ...errorFields(err) });
   return res.status(500).json({
     code: "INTERNAL_SERVER_ERROR",
     message: "An unexpected error occurred",
+    requestId: req.id,
   });
 }

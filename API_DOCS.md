@@ -33,7 +33,9 @@ All currency quantities are handled strictly as **integer minor units** (e.g., p
 - `100.00 EGP` $\rightarrow$ `10000`
 - `15.50 USD` $\rightarrow$ `1550`
 
-In request/response payloads, `amountMinor` is accepted as a number or stringified integer (to preserve 64-bit integer precision safely over JSON).
+**Responses always return money as decimal strings** (`"amountMinor": "65000"`), including shares, balances and suggestions, so no client loses precision. Requests accept a whole number or a string of digits.
+
+Each household has one currency. `currency` is optional on expenses, settlements and recurring expenses; sending a different one returns `400 CURRENCY_MISMATCH`.
 
 ### 1.2 Balance Invariant
 Within any household, the sum of all members' net balances is strictly zero:
@@ -54,14 +56,20 @@ Protected endpoints require a Bearer token in the `Authorization` header:
 Authorization: Bearer <accessToken>
 ```
 - Access tokens expire in **15 minutes**.
-- Refresh tokens are long-lived (30 days) and rotated upon each refresh call.
+- Refresh tokens are long-lived (30 days) and rotated upon each refresh call. Each one works exactly once.
 
 ### 2.2 Household Roles & Scopes
 - **Public:** No token required (`/auth/register`, `/auth/login`, `/auth/refresh`, `/health`).
 - **Authenticated:** Valid JWT required.
-- **Household Member:** Authenticated user must have an active membership in the target household (`memberships.status != 'left'`).
+- **Household Member:** Authenticated user must have an active membership in the target household (`memberships.status != 'left'`). Routes that take an entity id (such as `/expenses/:id`) return `404` to anyone outside its household.
 - **Household Admin:** Authenticated member must possess `role: "admin"` in the target household.
 - **Cron Service:** Internal routes require the `CRON_SECRET` sent via `Authorization: Bearer <CRON_SECRET>` or `x-cron-secret: <CRON_SECRET>`.
+
+### 2.3 Safe Retries (`Idempotency-Key`)
+Send an `Idempotency-Key: <uuid>` header when creating an expense or settlement, or converting shopping items. Repeating the request with the same key returns the original result instead of creating a second record. Reusing a key for a different request returns `409 IDEMPOTENCY_KEY_REUSED`. Keys are kept for 30 days.
+
+### 2.4 Lists
+List endpoints accept `limit` (default 100, maximum 200; expenses default to 50) and `offset`. Larger limits are capped at 200.
 
 ---
 
@@ -87,7 +95,10 @@ All error responses return an appropriate HTTP status code with JSON body:
 | `403` | `ADMIN_REQUIRED` | Operation requires household admin role. |
 | `404` | `NOT_FOUND` | Target resource does not exist. |
 | `409` | `EMAIL_EXISTS` | Email address already taken during registration. |
-| `409` | `CONFLICT` | Optimistic concurrency conflict (supplied `baseVersion` does not match the server's version). |
+| `409` | `VERSION_CONFLICT` | Optimistic concurrency conflict (supplied `baseVersion` does not match the server's version). |
+| `413` | `PAYLOAD_TOO_LARGE` | Request body is too large. |
+| `429` | `RATE_LIMITED` | Too many sign-in, registration or join attempts. Wait for the number of seconds in `Retry-After`. |
+| `503` | `STORAGE_UNAVAILABLE` | File storage failed or is not configured. |
 | `500` | `INTERNAL_SERVER_ERROR` | Unexpected unhandled server exception. |
 
 ---
@@ -95,7 +106,7 @@ All error responses return an appropriate HTTP status code with JSON body:
 ## 4. System & Health
 
 ### `GET /health` or `GET /api/v1/health`
-Checks database connectivity and server readiness.
+Checks database connectivity and server readiness. Returns `503` when the database is unreachable.
 
 - **Auth Required:** None
 - **Response `200 OK`:**
@@ -384,6 +395,9 @@ Generates a new random invite code and invalidates the old one.
 ### `PATCH /api/v1/households/memberships/:id`
 Updates a member's role or status.
 
+- Members can change their own `status`. Admins can also change roles and remove others (`status: "left"`).
+- Someone who left can only return with an invite code, and returns as a regular member. Removing someone retires the current invite code.
+- The last admin must promote someone else before stepping down or leaving (`409 LAST_ADMIN`).
 - **Auth Required:** Bearer Token
 - **Body:**
 ```json
@@ -426,7 +440,7 @@ Records a new shared expense.
     { "userId": "e4b6c93d-422f-45b7-a3aa-173822d36391" },
     { "userId": "87c7bb92-05f3-421b-871c-3e2849b38d99" }
   ],
-  "receiptUrl": "https://blob.vercel-storage.com/receipts/grocery.jpg"
+  "receiptUrl": "/uploads/receipts/7f91...-grocery.jpg?exp=...&sig=..."
 }
 ```
 - **Response `201 Created`:**
@@ -436,7 +450,7 @@ Records a new shared expense.
   "householdId": "2d1c6762-b91c-4ce1-a3f2-cbe8a3a242f3",
   "payerId": "e4b6c93d-422f-45b7-a3aa-173822d36391",
   "title": "Weekly Grocery Run",
-  "amountMinor": 65000,
+  "amountMinor": "65000",
   "currency": "EGP",
   "category": "Groceries",
   "splitMethod": "equal",
@@ -445,11 +459,11 @@ Records a new shared expense.
   "shares": [
     {
       "userId": "e4b6c93d-422f-45b7-a3aa-173822d36391",
-      "shareMinor": 32500
+      "shareMinor": "32500"
     },
     {
       "userId": "87c7bb92-05f3-421b-871c-3e2849b38d99",
-      "shareMinor": 32500
+      "shareMinor": "32500"
     }
   ]
 }
@@ -464,8 +478,8 @@ Lists expenses with filtering and pagination.
 - **Query Parameters:**
   - `category` (optional string): Filter by category.
   - `status` (optional `"active"` | `"cancelled"` | `"disputed"`): Defaults to all.
-  - `limit` (optional integer, e.g., `20`).
-  - `offset` (optional integer, e.g., `0`).
+  - `from` / `to` (optional date or timestamp): `from` is inclusive, `to` is exclusive.
+  - `limit` (optional, default `50`, maximum `200`) and `offset`.
 - **Response `200 OK`:** Array of expense objects including participants and calculated shares.
 
 ---
@@ -495,7 +509,9 @@ Edits an expense. **Requires Optimistic Concurrency Control.**
   ]
 }
 ```
-- If `baseVersion` does not match the server's current version, returns `409 Conflict`.
+- If `baseVersion` does not match the server's current version, returns `409 VERSION_CONFLICT` with the current record in `details.serverEntity`.
+- Changing only `amountMinor` keeps an equal, percentage or weighted split. For an `exact` split, send `participants` too.
+- A cancelled expense cannot be edited.
 - On success, increments `version` and writes an entry to `expense_events` and `change_log`.
 
 ---
@@ -522,6 +538,16 @@ Marks an expense as `disputed` for household discussion.
 
 ---
 
+### `POST /api/v1/expenses/:id/resolve`
+Ends a dispute and returns the expense to `active`, so it counts in balances again. Disputed expenses are left out of balances. Only the person who raised the dispute or an admin can do this. Optional body: `{ "reason": "..." }`.
+
+---
+
+### `GET /api/v1/expenses/:id/receipt`
+Returns `{ "url": "..." }`, a fresh link to the receipt. See section 13.2.
+
+---
+
 ### `POST /api/v1/expenses/:id/comments`
 Appends a discussion message to an expense.
 
@@ -545,29 +571,31 @@ Calculates real-time net balances for all household members from active expenses
 - **Response `200 OK`:**
 ```json
 {
-  "householdId": "2d1c6762-b91c-4ce1-a3f2-cbe8a3a242f3",
-  "netBalances": [
+  "balances": [
     {
       "userId": "e4b6c93d-422f-45b7-a3aa-173822d36391",
-      "displayName": "Ahmed Bahig",
-      "balanceMinor": 32500
-    },
-    {
-      "userId": "87c7bb92-05f3-421b-871c-3e2849b38d99",
-      "displayName": "Karim Nour",
-      "balanceMinor": -32500
+      "paidMinor": "65000",
+      "owedSharesMinor": "32500",
+      "settlementsSentMinor": "0",
+      "settlementsReceivedMinor": "0",
+      "netBalanceMinor": "32500",
+      "user": { "userId": "e4b6c93d-...", "displayName": "Ahmed", "status": "active" }
     }
   ],
   "suggestions": [
     {
-      "from": "87c7bb92-05f3-421b-871c-3e2849b38d99",
-      "to": "e4b6c93d-422f-45b7-a3aa-173822d36391",
-      "amountMinor": 32500
+      "fromUser": "87c7bb92-05f3-421b-871c-3e2849b38d99",
+      "fromUserName": "Karim",
+      "toUser": "e4b6c93d-422f-45b7-a3aa-173822d36391",
+      "toUserName": "Ahmed",
+      "amountMinor": "32500",
+      "toInstapayLink": null,
+      "toInstapayUsername": null
     }
   ]
 }
 ```
-*Note: A positive `balanceMinor` indicates the user is owed money (creditor). A negative `balanceMinor` indicates the user owes money (debtor).*
+*Note: A positive `netBalanceMinor` indicates the user is owed money (creditor). A negative `netBalanceMinor` indicates the user owes money (debtor).*
 
 ---
 
@@ -575,7 +603,7 @@ Calculates real-time net balances for all household members from active expenses
 Returns only the greedy minimum-transfer settlement suggestions for settling debts within the household.
 
 - **Auth Required:** Bearer Token (Household Member)
-- **Response `200 OK`:** Array of `{ from, to, amountMinor }`.
+- **Response `200 OK`:** Array in the same format as `suggestions` above.
 
 ---
 
@@ -585,6 +613,7 @@ Settlements record real-world payments (cash, bank transfer, InstaPay) between m
 - When created, status is `"pending"`.
 - Pending settlements **do not** affect balances.
 - Once the recipient calls `/confirm`, status changes to `"confirmed"` and the ledger balance is updated.
+- Confirming and rejecting are final. Changing the decision afterwards returns `409 SETTLEMENT_FINAL`.
 
 ---
 
@@ -649,6 +678,9 @@ Recipient or sender rejects the settlement.
 #### `GET /api/v1/households/:householdId/notes`
 Lists notes accessible to the requesting user (filtered server-side for private notes).
 
+#### `PATCH /api/v1/notes/:id`
+Edits `title`, `body` or `pinned` (author only). Send `baseVersion` to detect conflicting edits.
+
 #### `POST /api/v1/notes/:id/read`
 Records a read-receipt (`note_reads`).
 
@@ -674,6 +706,7 @@ Creates a recurring chore with an ordered rotation list.
   "firstDueOn": "2026-11-01T20:00:00.000Z"
 }
 ```
+- `frequency`: `"daily"`, `"weekly"` (default), `"biweekly"` or `"monthly"`.
 
 #### `GET /api/v1/households/:householdId/chores`
 Lists chores configured for the household.
@@ -682,7 +715,7 @@ Lists chores configured for the household.
 Lists active and past chore assignments.
 
 #### `PATCH /api/v1/chores/assignments/:id`
-Marks assignment as `"completed"` or `"skipped"`. When completed, the system automatically creates the next assignment for the next user in the rotation list.
+Marks assignment as `"completed"` or `"skipped"`. Either way, the next assignment goes to the next person in the rotation who still lives there, due on the next date by `frequency` that is not already past. Repeating the call changes nothing.
 - **Body:**
 ```json
 {
@@ -708,10 +741,13 @@ Adds an item to the household shopping list.
 Lists shopping items.
 
 #### `PATCH /api/v1/shopping/:id`
-Updates item state (e.g. `status: "bought"`).
+Updates `name`, `qty` or `isBought` (`{ "isBought": true }`). Send `baseVersion` to detect conflicting edits; marking an item bought always succeeds.
+
+#### `DELETE /api/v1/shopping/:id`
+Removes an item from the list.
 
 #### `POST /api/v1/households/:householdId/shopping/to-expense`
-Converts multiple bought shopping items into a single active split expense in one atomic transaction.
+Converts shopping items into a single active split expense and takes them off the list, in one atomic transaction. If any item was already converted or removed, nothing happens and it returns `409 ITEMS_UNAVAILABLE`.
 - **Body:**
 ```json
 {
@@ -756,6 +792,11 @@ Casts or updates the user's vote (single-vote enforcement).
 
 ---
 
+#### `POST /api/v1/polls/:id/close`
+Closes a poll now (creator or admin). Voting after a poll closes, here or at `closesAt`, returns `409 POLL_CLOSED`.
+
+---
+
 ### 10.5 Away Periods
 
 #### `POST /api/v1/households/:householdId/away-periods`
@@ -773,6 +814,35 @@ Lists away periods for the household.
 
 ---
 
+### 10.6 Recurring Expenses
+
+#### `POST /api/v1/households/:householdId/recurring`
+Creates an expense automatically on a schedule. The daily job adds each one on its date in the household's time zone.
+- **Body:** the same fields as an expense, plus:
+```json
+{
+  "title": "Rent",
+  "amountMinor": "900000",
+  "payerId": "e4b6c93d-422f-45b7-a3aa-173822d36391",
+  "participants": [{ "userId": "e4b6c93d-422f-45b7-a3aa-173822d36391" }],
+  "rrule": "FREQ=MONTHLY;BYMONTHDAY=1",
+  "startsOn": "2027-01-01"
+}
+```
+- `rrule` supports `FREQ` (`DAILY`, `WEEKLY`, `MONTHLY`, `YEARLY`), `INTERVAL`, `BYDAY` (weekly) and `BYMONTHDAY` (`1`-`31`, or `-1` for the last day). In a shorter month, the expense falls on the last day.
+- If the payer leaves, or anyone in a percentage or exact split does, the template is paused (`active: false`).
+
+#### `GET /api/v1/households/:householdId/recurring`
+Lists templates, soonest first.
+
+#### `PATCH /api/v1/recurring/:id`
+Edits a template. `{ "active": false }` pauses it; resuming skips the dates missed while paused.
+
+#### `DELETE /api/v1/recurring/:id`
+Deletes a template. Expenses it already created stay.
+
+---
+
 ## 11. Offline-First Sync Protocol
 
 The sync engine uses an idempotent operation queue for writes (`push`) and an append-only change log cursor for reads (`pull`).
@@ -780,6 +850,10 @@ The sync engine uses an idempotent operation queue for writes (`push`) and an ap
 ### `POST /api/v1/sync/push`
 Pushes a batch of up to 50 offline operations created by the client.
 - **Idempotency:** Each operation has an `operationId`. The server stores a SHA-256 hash of the payload in `sync_operations`. Re-sending an identical operation returns `status: "duplicate"`.
+- **Operations:** `create`, `update` and `delete` for `expense`, `settlement`, `note` and `shopping_item`, with the same fields and rules as the REST routes.
+  - Deleting an `expense` cancels it, because the ledger keeps its history.
+  - Update a `settlement` with `{ "status": "confirmed" }` or `{ "status": "rejected" }`.
+- **Failures:** `rejected` results carry `code` and `error`. If `retryable` is `true`, the server failed: keep the operation and send it again.
 - **Conflict Handling:** Updates check `baseVersion`. Stale updates return `status: "conflict"` alongside the current server state without failing the rest of the batch.
 
 - **Body:**
@@ -825,7 +899,7 @@ Pushes a batch of up to 50 offline operations created by the client.
 Fetches incremental changes from the household `change_log`.
 
 - **Query Parameters:**
-  - `cursor` (optional BigInt sequence string): Sequence number of the last received change. If omitted, starts from `0`.
+  - `cursor` (optional string): `nextCursor` from the previous response. Omit it to start from the beginning.
 - **Response `200 OK`:**
 ```json
 {
@@ -833,17 +907,29 @@ Fetches incremental changes from the household `change_log`.
     {
       "seq": "1042",
       "householdId": "2d1c6762-b91c-4ce1-a3f2-cbe8a3a242f3",
-      "entityType": "expense",
+      "entityType": "shopping_item",
       "entityId": "7ca641e7-fbcf-4a39-a78b-30eb8a2e70e9",
       "op": "upsert",
       "version": 1,
-      "createdAt": "2026-10-29T21:20:00.000Z"
+      "createdAt": "2026-10-29T21:20:00.000Z",
+      "data": { "id": "7ca641e7-...", "name": "Milk", "version": 1 }
     }
   ],
   "nextCursor": "1042",
+  "hasMore": false,
+  "householdIds": ["2d1c6762-b91c-4ce1-a3f2-cbe8a3a242f3"],
   "resyncRequired": false
 }
 ```
+- `data` is the entity's current state, or `null` when `op` is `"delete"`. Several changes to one entity are combined.
+- Pull again while `hasMore` is `true`.
+- `householdIds` lists the user's current households. Drop local data for any other.
+- When `resyncRequired` is `true`, the log can't bring this client up to date: it was offline for over 90 days, or the user just joined a household. Load a snapshot of every household.
+
+### `GET /api/v1/sync/snapshot/:householdId`
+Returns everything in one household: `household`, `members`, `expenses`, `settlements`, `notes`, `shoppingItems`, `chores`, `choreAssignments`, `polls`, `awayPeriods`, `recurringExpenses` and a `cursor`.
+- Expenses come 500 at a time. While `nextExpenseId` is not `null`, request `?afterExpenseId=<nextExpenseId>`; those pages contain only expenses.
+- Then continue pulling from `cursor`. With several households, use the lowest one.
 
 ---
 
@@ -869,6 +955,11 @@ Registers or refreshes a Firebase Cloud Messaging (FCM) token for push notificat
 }
 ```
 
+### `DELETE /api/v1/devices`
+Removes a token. Call it on sign-out with `{ "fcmToken": "..." }`.
+
+Notifications are sent for new and disputed expenses, settlements, notes addressed to someone and chore turns. The server needs `FCM_SERVICE_ACCOUNT_JSON`; without it nothing is sent.
+
 ---
 
 ## 13. Receipt & File Uploads
@@ -886,9 +977,14 @@ For native Android Jetpack Compose camera capture code, see [`docs/android-camer
 
 ---
 
+### 13.2 Private Receipts
+Receipts are private. Every `receiptUrl` in a response is a link that works for 15 minutes without a token, and may redirect to storage. If a cached link has expired (`403 INVALID_LINK`), get a new one from `GET /expenses/:id/receipt`. Links can be sent back unchanged when creating or editing an expense. Avatars are public.
+
+---
+
 ### `POST /api/v1/uploads/direct`
 Directly receives a base64-encoded image captured by a camera or image picker.
-- Size limit: **500 KB** (strictly enforced).
+- Size limit: `RECEIPT_MAX_BYTES`, **500 KB** by default. The file must really be a JPEG, PNG or WebP image.
 - Storage: Uploads to Cloudflare R2 (S3-compatible bucket `catoza`) when credentials are set; falls back to local disk (`/uploads/...`) in development.
 
 - **Auth Required:** Bearer Token
@@ -904,7 +1000,7 @@ Directly receives a base64-encoded image captured by a camera or image picker.
 - **Response `201 Created`:**
 ```json
 {
-  "url": "https://pub-xxx.r2.dev/receipts/f8a1...-receipt_camera_snap.jpg",
+  "url": "/uploads/receipts/f8a1...-receipt_camera_snap.jpg?exp=...&sig=...",
   "fileKey": "receipts/f8a1...-receipt_camera_snap.jpg",
   "sizeBytes": 215400,
   "contentType": "image/jpeg"
@@ -926,12 +1022,14 @@ Requests an upload target URL / metadata for receipt images. Generates an S3 pre
 }
 ```
 - Allowed types: `image/jpeg`, `image/png`, `image/webp`.
+- `sizeBytes` is required. The upload must be a `PUT` with exactly that size and `Content-Type`, within 10 minutes, or storage refuses it.
+- Set the expense's `receiptUrl` to the returned `publicUrl`.
 - **Response `200 OK`:**
 ```json
 {
   "uploadUrl": "https://002a043468f0003307e86563ada4b83e.r2.cloudflarestorage.com/catoza/receipts/...?...X-Amz-Signature=...",
   "fileKey": "receipts/7f918e...-receipt_oct29.jpg",
-  "publicUrl": "https://pub-xxx.r2.dev/receipts/...",
+  "publicUrl": "/uploads/receipts/...?exp=...&sig=...",
   "maxSizeBytes": 524288,
   "allowedTypes": ["image/jpeg", "image/png", "image/webp"]
 }
@@ -957,11 +1055,11 @@ Requests upload target metadata for a profile picture.
 
 ## 14. Internal Cron & Automation
 
-### `POST /api/v1/internal/cron/daily`
+### `GET` or `POST /api/v1/internal/cron/daily`
 Triggered automatically once daily by Vercel Cron (schedule: `0 4 * * *`). Performs database maintenance:
-1. Generates recurring expenses due today from active `recurring_templates` and advances `nextRunOn`.
+1. Creates recurring expenses that are due, including any missed, and advances `nextRunOn`. Running it twice never creates one twice.
 2. Prunes `sync_operations` records older than 30 days.
-3. Prunes `change_log` entries older than 90 days.
+3. Prunes `change_log` entries older than 90 days, expired sessions and old rate-limit counters.
 
 - **Auth Required:** `Authorization: Bearer <CRON_SECRET>` or `x-cron-secret: <CRON_SECRET>`
 - **Response `200 OK`:**
@@ -971,6 +1069,8 @@ Triggered automatically once daily by Vercel Cron (schedule: `0 4 * * *`). Perfo
   "timestamp": "2026-10-30T04:00:00.000Z",
   "results": {
     "recurringProcessed": 2,
+    "recurringFailed": 0,
+    "sessionsPruned": 4,
     "syncOperationsPruned": 145,
     "changeLogPruned": 320
   }

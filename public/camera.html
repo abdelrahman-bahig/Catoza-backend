@@ -421,7 +421,7 @@
       }
 
       const uploadedUrl = data.url || (data.upload && data.upload.url);
-      showStatus(`✅ Upload Successful!<br><strong>URL:</strong> <a href="${uploadedUrl}" target="_blank" style="color:#6ee7b7">${uploadedUrl}</a>`, "success");
+      showStatus("✅ Upload successful! ", "success", uploadedUrl);
     } catch (err) {
       showStatus(`❌ ${err.message}`, "error");
     } finally {
@@ -430,8 +430,16 @@
     }
   }
 
-  function showStatus(html, type) {
-    statusBox.innerHTML = html;
+  function showStatus(text, type, url) {
+    statusBox.textContent = text;
+    if (url) {
+      const link = document.createElement("a");
+      link.href = url;
+      link.target = "_blank";
+      link.style.color = "#6ee7b7";
+      link.textContent = "Open photo";
+      statusBox.append(link);
+    }
     statusBox.className = `status-box active ${type}`;
   }
 </script>

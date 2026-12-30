@@ -8,7 +8,7 @@ Serverless TypeScript backend for the **Flatmates** application, designed to run
 
 1. **Serverless & Stateless Architecture:**
    - Designed for Vercel Functions with fast cold-start performance.
-   - Database connections pooled via `@neondatabase/serverless` / `pg.Pool`.
+   - Database connections pooled via `pg.Pool` and Neon's pooled endpoint.
    - Native Vercel zero-config routing via `vercel.json` and `api/index.ts`.
 
 2. **Server-Authoritative Ledger & Pure Domain Core:**
@@ -30,19 +30,20 @@ Serverless TypeScript backend for the **Flatmates** application, designed to run
    - Shopping items with one-tap conversion to active expenses (`shopping_items -> expenses`).
    - Polls with single-vote enforcement.
    - Away periods for household members.
-   - Daily sweep job (`/api/v1/internal/cron/daily`) for recurring expense generation, chore rotation, and pruning old sync/change records to stay within free-tier limits.
+   - Daily sweep job (`/api/v1/internal/cron/daily`) for recurring expenses and pruning old sync/change records to stay within free-tier limits.
 
 ---
 
 ## 🗄️ Database Schema (Postgres / Drizzle)
 
-The schema defines 22 tables in `src/db/schema.ts`:
+The schema defines 24 tables in `src/db/schema.ts`:
 - **Auth & Accounts:** `users`, `sessions` (rotating refresh tokens), `devices` (FCM tokens).
 - **Households & Memberships:** `households`, `memberships`, `away_periods`.
 - **Expenses & Ledger:** `expenses`, `expense_shares`, `expense_events` (audit log), `expense_comments`.
 - **Settlements:** `settlements`.
 - **Household Life:** `notes`, `note_reads`, `chores`, `chore_assignments`, `shopping_items`, `polls`, `poll_options`, `poll_votes`, `recurring_templates`.
-- **Sync & Replication:** `sync_operations` (idempotency), `change_log` (cursor tracking).
+- **Sync & Replication:** `sync_operations` (idempotency), `change_log` (cursor tracking), `sync_state`.
+- **Abuse protection:** `rate_limits`.
 
 ### Critical Indexes
 - `expenses(household_id, expense_date DESC)`
@@ -76,6 +77,8 @@ The schema defines 22 tables in `src/db/schema.ts`:
 | | `PATCH` | `/expenses/:id` | Edit expense with optimistic version check |
 | | `POST` | `/expenses/:id/cancel` | Cancel expense |
 | | `POST` | `/expenses/:id/dispute` | Dispute expense |
+| | `POST` | `/expenses/:id/resolve` | End a dispute |
+| | `GET` | `/expenses/:id/receipt` | Fresh link to the receipt |
 | | `POST` | `/expenses/:id/comments` | Add comment to expense |
 | **Balances** | `GET` | `/households/:id/balances` | Live member balances & totals |
 | | `GET` | `/households/:id/balances/suggestions` | Settle-up min-transfer suggestions |
@@ -84,19 +87,25 @@ The schema defines 22 tables in `src/db/schema.ts`:
 | | `POST` | `/settlements/:id/confirm` | Confirm receipt (recipient only) |
 | | `POST` | `/settlements/:id/reject` | Reject settlement |
 | **Household Life** | `GET/POST` | `/households/:id/notes` | Notes (private notes filtered server-side) |
+| | `PATCH/DELETE` | `/notes/:id` | Edit or delete a note |
 | | `POST` | `/notes/:id/read` | Mark note as read |
 | | `GET/POST` | `/households/:id/chores` | Chores & rotations |
 | | `PATCH` | `/chores/assignments/:id` | Complete chore assignment & advance rotation |
 | | `GET/POST` | `/households/:id/shopping` | Shopping list items |
+| | `PATCH/DELETE` | `/shopping/:id` | Edit, buy or remove an item |
 | | `POST` | `/households/:id/shopping/to-expense` | Convert bought items to an active expense |
 | | `GET/POST` | `/households/:id/polls` | Polls & choices |
 | | `POST` | `/polls/:id/vote` | Cast vote on poll |
+| | `POST` | `/polls/:id/close` | Close a poll |
 | | `GET/POST` | `/households/:id/away-periods` | Away periods |
+| | `GET/POST` | `/households/:id/recurring` | Recurring expenses |
+| | `PATCH/DELETE` | `/recurring/:id` | Edit, pause or delete a recurring expense |
 | **Sync** | `POST` | `/sync/push` | Idempotent batch push with conflict detection |
 | | `GET` | `/sync/pull?cursor=N` | Cursor-based change log pull |
-| **Devices** | `POST` | `/devices` | Register FCM push notification token |
+| | `GET` | `/sync/snapshot/:householdId` | Full state of one household |
+| **Devices** | `POST/DELETE` | `/devices` | Register or remove an FCM push token |
 | **Uploads** | `POST` | `/uploads/receipt` | Signed receipt upload with 500 KB limit |
-| **Internal Ops**| `POST` | `/internal/cron/daily` | Daily sweep (protected by `CRON_SECRET`) |
+| **Internal Ops**| `GET/POST` | `/internal/cron/daily` | Daily sweep (protected by `CRON_SECRET`) |
 
 ---
 
@@ -126,7 +135,7 @@ Generate Drizzle migrations:
 ```bash
 npm run db:generate
 ```
-Apply migrations to Postgres:
+Apply migrations to Postgres (safe to run repeatedly; only new ones are applied):
 ```bash
 npm run db:migrate
 ```
@@ -146,11 +155,17 @@ The server will start on `http://localhost:3000`. Test `/api/v1/health` in your 
 curl http://localhost:3000/api/v1/health
 ```
 
-### 5. Run Unit & Property Tests
+### 5. Run Tests
 ```bash
-npm test
+npm run typecheck
+npm run test:unit
 ```
-All domain core tests (worked example, remainder allocation, percentage/shares splits, invariants) run with Vitest.
+Integration tests run the API against a real Postgres. The database is **wiped on every run**, so its name must contain `test`:
+```bash
+createdb flatmates_test
+TEST_DATABASE_URL=postgres://postgres@localhost:5432/flatmates_test npm test
+```
+Without `TEST_DATABASE_URL` the integration tests are skipped. CI always runs them.
 
 ---
 
@@ -163,4 +178,11 @@ All domain core tests (worked example, remainder allocation, percentage/shares s
    - `JWT_SECRET`
    - `JWT_REFRESH_SECRET`
    - `CRON_SECRET`
-4. Deploy! Vercel automatically maps `/api/*` to `api/index.ts` and configures the daily cron job via `vercel.json`.
+   - `R2_ENDPOINT`, `R2_BUCKET`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`
+   - Optional: `R2_PUBLIC_URL` (avatars), `CORS_ORIGINS` (comma-separated web origins), `FCM_SERVICE_ACCOUNT_JSON` (push), `DB_POOL_MAX`
+
+   The three secrets are required and must be different random values, for example from `openssl rand -hex 32`. The app does not start without them.
+4. Run `npm run db:migrate` against the production database **before** deploying. Migrations only add to the schema, so the previous version keeps working and can be rolled back to.
+5. Deploy! Vercel automatically maps `/api/*` to `api/index.ts` and configures the daily cron job via `vercel.json`.
+
+If `R2_PUBLIC_URL` makes the whole bucket public, anyone who learns a receipt's random file name can open it there. Keep the bucket private if receipts must stay strictly private.
