@@ -184,6 +184,11 @@ export const login = z.object({
   deviceName: z.string().max(100).optional(),
 });
 
+export const google = z.object({
+  idToken: z.string().min(20).max(8_000),
+  deviceName: z.string().max(100).optional(),
+});
+
 /** List paging. Values above the maximum are capped rather than rejected. */
 export const page = z.object({
   limit: z.coerce.number().int().positive().default(100).transform((n) => Math.min(n, 200)),
