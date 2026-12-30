@@ -1,10 +1,13 @@
 import { describe, it, expect, afterAll } from "vitest";
 import fs from "fs";
+import os from "os";
 import path from "path";
 import { UploadService } from "../upload.service.js";
 
 describe("UploadService", () => {
-  const uploadsDir = path.join(process.cwd(), "uploads");
+  // A temporary folder, so running the tests never touches photos saved during development.
+  const uploadsDir = fs.mkdtempSync(path.join(os.tmpdir(), "uploads-"));
+  process.env.UPLOADS_DIR = uploadsDir;
 
   afterAll(async () => {
     // Clean up created test uploads folder
@@ -30,17 +33,10 @@ describe("UploadService", () => {
     }
   });
 
-  it("should generate upload metadata correctly", async () => {
-    const meta = await UploadService.getUploadMetadata({
-      type: "receipts",
-      filename: "receipt.jpg",
-      contentType: "image/jpeg",
-      sizeBytes: 150000,
-    });
-
-    expect(meta.uploadUrl).toBeDefined();
-    expect(meta.fileKey).toContain("receipts/");
-    expect(meta.maxSizeBytes).toBe(524288);
+  it("refuses signed uploads when R2 is not configured", async () => {
+    await expect(
+      UploadService.getUploadMetadata({ type: "receipts", contentType: "image/jpeg", sizeBytes: 150000 })
+    ).rejects.toMatchObject({ statusCode: 503 });
   });
 
   it("should reject metadata for file size exceeding 500 KB", async () => {
@@ -57,6 +53,7 @@ describe("UploadService", () => {
       UploadService.getUploadMetadata({
         type: "receipts",
         contentType: "application/pdf",
+        sizeBytes: 100,
       })
     ).rejects.toThrow("Only JPEG, PNG, and WebP are accepted");
   });
@@ -76,11 +73,11 @@ describe("UploadService", () => {
     expect(result.sizeBytes).toBeGreaterThan(0);
     expect(result.contentType).toBe("image/png");
 
-    const fullPath = path.join(process.cwd(), "uploads", result.fileKey);
+    const fullPath = path.join(uploadsDir, result.fileKey);
     expect(fs.existsSync(fullPath)).toBe(true);
   });
 
-  it("should successfully save an avatar photo", async () => {
+  it("should save an avatar with its real type, not the declared one", async () => {
     const validPngBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
 
     const result = await UploadService.saveImage({
@@ -91,8 +88,18 @@ describe("UploadService", () => {
     });
 
     expect(result.url).toContain("/uploads/avatars/");
-    expect(result.fileKey).toContain("avatars/");
-    expect(result.contentType).toBe("image/jpeg");
+    expect(result.fileKey).toMatch(/^avatars\/.*\.png$/);
+    expect(result.contentType).toBe("image/png");
+  });
+
+  it("should reject data that is not an image", async () => {
+    await expect(
+      UploadService.saveImage({
+        base64Data: Buffer.from("<script>alert(1)</script>").toString("base64"),
+        type: "avatars",
+        contentType: "image/png",
+      })
+    ).rejects.toMatchObject({ code: "INVALID_FILE_TYPE" });
   });
 
   it("should reject base64 payload exceeding 500 KB", async () => {
@@ -119,8 +126,13 @@ describe("UploadService", () => {
         type: "receipts",
         filename: "test.jpg",
         contentType: "image/jpeg",
+        sizeBytes: 1234,
       });
 
+      const signed = new URL(meta.uploadUrl).searchParams;
+      expect(signed.get("X-Amz-SignedHeaders")).toBe("content-length;content-type;host");
+      expect([...signed.keys()].join()).not.toContain("checksum");
+      expect(meta.publicUrl).toMatch(/^\/uploads\/receipts\/.*\?exp=\d+&sig=/);
       expect(meta.uploadUrl).toContain("https://002a043468f0003307e86563ada4b83e.r2.cloudflarestorage.com/catoza/receipts/");
       expect(meta.uploadUrl).toContain("X-Amz-Signature");
     } finally {
@@ -146,7 +158,7 @@ describe("UploadService", () => {
       contentType: "image/png",
     });
 
-    const fullPath = path.join(process.cwd(), "uploads", result.fileKey);
+    const fullPath = path.join(uploadsDir, result.fileKey);
     expect(fs.existsSync(fullPath)).toBe(true);
 
     const deleted = await UploadService.deleteFile(result.fileKey);

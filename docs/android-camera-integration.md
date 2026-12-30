@@ -155,6 +155,10 @@ suspend fun compressImageToBase64(context: Context, file: File): String = withCo
 
 ---
 
+> Pass the returned `url` as the expense's `receiptUrl`. Receipt links expire after 15 minutes: always display the `receiptUrl` from the latest API response, or request a new one from `GET /api/v1/expenses/:id/receipt`. The link is a path, so prefix it with your API's address.
+
+---
+
 ## 2. Profile Photo (Avatar) Upload
 
 Use `POST /api/v1/auth/me/avatar` to update the logged-in user's profile picture:

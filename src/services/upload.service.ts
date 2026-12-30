@@ -1,12 +1,60 @@
 import crypto from "crypto";
 import fs from "fs";
 import path from "path";
+import { Readable } from "stream";
 import { S3Client, PutObjectCommand, GetObjectCommand, DeleteObjectCommand } from "@aws-sdk/client-s3";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
+import { intEnv, isProduction } from "../config.js";
 import { ApiError } from "../errors.js";
+import { signReceiptUrl } from "../lib/receipt-links.js";
+import { errorFields, log } from "../lib/log.js";
 
-const MAX_BYTES = parseInt(process.env.RECEIPT_MAX_BYTES || "524288", 10); // 500 KB free-tier cap
-const ALLOWED_MIME_TYPES = ["image/jpeg", "image/png", "image/webp"];
+// Base64 adds a third, and Vercel rejects request bodies over 4.5 MB.
+const MAX_BYTES = Math.min(intEnv("RECEIPT_MAX_BYTES", 524_288), 3_000_000);
+const MAX_LABEL = MAX_BYTES === 524_288 ? "500 KB" : `${Math.floor(MAX_BYTES / 1024)} KB`;
+
+/** Room for a base64 image of the maximum size plus the other fields. */
+export const UPLOAD_BODY_LIMIT = Math.ceil((MAX_BYTES * 4) / 3) + 10_000;
+
+const EXTENSIONS: Record<string, string> = {
+  "image/jpeg": ".jpg",
+  "image/png": ".png",
+  "image/webp": ".webp",
+};
+const ALLOWED_MIME_TYPES = Object.keys(EXTENSIONS);
+
+export type UploadType = "receipts" | "avatars";
+
+/** The image type according to the file's own bytes, whatever the client claims. */
+function sniffImageType(buffer: Buffer): string | null {
+  if (buffer.subarray(0, 3).equals(Buffer.from([0xff, 0xd8, 0xff]))) return "image/jpeg";
+  if (buffer.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) return "image/png";
+  if (buffer.toString("latin1", 0, 4) === "RIFF" && buffer.toString("latin1", 8, 12) === "WEBP") return "image/webp";
+  return null;
+}
+
+/** Safe because the extension always comes from newKey, never from the client. */
+export function contentTypeOf(filename: string): string {
+  const ext = path.extname(filename).toLowerCase();
+  return Object.entries(EXTENSIONS).find(([, e]) => e === ext)?.[0] ?? "application/octet-stream";
+}
+
+/** An unguessable key that ends in the extension matching the content type. */
+function newKey(type: UploadType, contentType: string, filename?: string): string {
+  const stem = path
+    .parse(path.basename(filename ?? "photo"))
+    .name.replace(/[^a-zA-Z0-9-]/g, "_")
+    .slice(0, 60);
+  return `${type}/${crypto.randomBytes(16).toString("hex")}-${stem || "photo"}${EXTENSIONS[contentType]}`;
+}
+
+export function localUploadPath(fileKey: string): string {
+  return path.join(process.env.UPLOADS_DIR || path.join(process.cwd(), "uploads"), fileKey);
+}
+
+function storageUnavailable() {
+  return new ApiError(503, "STORAGE_UNAVAILABLE", "File storage is unavailable. Try again later.");
+}
 
 export interface UploadResult {
   url: string;
@@ -52,7 +100,7 @@ export class UploadService {
           accountId = accountId || match[1];
         }
       } catch (err) {
-        console.warn("Failed to parse R2_URL:", err);
+        log("warn", "R2_URL is not a valid URL", errorFields(err));
       }
     }
 
@@ -90,6 +138,9 @@ export class UploadService {
 
     cachedS3Client = new S3Client({
       region: "auto",
+      // By default the SDK signs a checksum of an empty body into upload URLs, which breaks real uploads.
+      requestChecksumCalculation: "WHEN_REQUIRED",
+      responseChecksumValidation: "WHEN_REQUIRED",
       endpoint: config.endpoint,
       forcePathStyle: true,
       credentials: {
@@ -102,205 +153,142 @@ export class UploadService {
     return cachedS3Client;
   }
 
-  /**
-   * Format public access URL for a stored key.
-   */
-  static resolvePublicUrl(fileKey: string): string {
-    const config = this.getR2Config();
-    if (config.publicUrl) {
-      return `${config.publicUrl.replace(/\/+$/, "")}/${fileKey}`;
-    }
-    return `/uploads/${fileKey}`;
+  /** URL for a stored file: a signed, expiring link for receipts and a public one for avatars. */
+  static resolveUrl(fileKey: string): string {
+    if (fileKey.startsWith("receipts/")) return signReceiptUrl(`/uploads/${fileKey}`);
+    const { publicUrl } = this.getR2Config();
+    return publicUrl ? `${publicUrl.replace(/\/+$/, "")}/${fileKey}` : `/uploads/${fileKey}`;
   }
 
-  /**
-   * Save a base64 or raw image buffer either to Cloudflare R2 (when credentials provided),
-   * Vercel Blob (fallback), or local disk under ./uploads/ (dev fallback).
-   */
+  /** Stores a base64 image in R2, or on local disk during development when R2 isn't configured. */
   static async saveImage(options: {
     base64Data: string;
-    type: "receipts" | "avatars";
+    type: UploadType;
     filename?: string;
     contentType?: string;
   }): Promise<UploadResult> {
-    const { base64Data, type, filename } = options;
-
-    let rawBase64 = base64Data;
-    let detectedType = options.contentType;
-
-    const dataUrlMatch = base64Data.match(/^data:([a-zA-Z0-9]+\/[a-zA-Z0-9-.+]+);base64,(.+)$/);
-    if (dataUrlMatch) {
-      detectedType = dataUrlMatch[1];
-      rawBase64 = dataUrlMatch[2];
-    }
-
-    const contentType = detectedType || "image/jpeg";
-    if (!ALLOWED_MIME_TYPES.includes(contentType)) {
+    const dataUrl = /^data:([a-z0-9]+\/[a-z0-9.+-]+);base64,/i.exec(options.base64Data);
+    const declared = dataUrl?.[1] ?? options.contentType;
+    if (declared && !ALLOWED_MIME_TYPES.includes(declared)) {
       throw ApiError.badRequest(
-        `Invalid image type '${contentType}'. Only JPEG, PNG, and WebP are allowed.`,
+        `Invalid image type '${declared}'. Only JPEG, PNG, and WebP are allowed.`,
         "INVALID_FILE_TYPE"
       );
     }
 
-    const buffer = Buffer.from(rawBase64, "base64");
-
-    if (buffer.length === 0) {
-      throw ApiError.badRequest("Image data is empty", "EMPTY_PAYLOAD");
-    }
-
+    const buffer = Buffer.from(options.base64Data.slice(dataUrl?.[0].length ?? 0), "base64");
+    if (buffer.length === 0) throw ApiError.badRequest("Image data is empty", "EMPTY_PAYLOAD");
     if (buffer.length > MAX_BYTES) {
       throw ApiError.badRequest(
-        `Image size (${buffer.length} bytes) exceeds the 500 KB limit. Compress the photo before uploading.`,
+        `Image size (${buffer.length} bytes) exceeds the ${MAX_LABEL} limit. Compress the photo before uploading.`,
         "FILE_TOO_LARGE"
       );
     }
+    const contentType = sniffImageType(buffer);
+    if (!contentType) {
+      throw ApiError.badRequest("The file is not a JPEG, PNG or WebP image", "INVALID_FILE_TYPE");
+    }
 
-    const ext = contentType === "image/png" ? ".png" : contentType === "image/webp" ? ".webp" : ".jpg";
-    const cleanFilename = filename ? path.basename(filename).replace(/[^a-zA-Z0-9.-]/g, "_") : `photo${ext}`;
-    const uniqueKey = `${type}/${crypto.randomBytes(12).toString("hex")}-${cleanFilename}`;
-
+    const fileKey = newKey(options.type, contentType, options.filename);
     const s3 = this.getS3Client();
-    const r2Config = this.getR2Config();
-
-    // 1. Cloudflare R2 Upload
-    if (s3 && r2Config.bucket) {
+    if (s3) {
       try {
         await s3.send(
           new PutObjectCommand({
-            Bucket: r2Config.bucket,
-            Key: uniqueKey,
+            Bucket: this.getR2Config().bucket,
+            Key: fileKey,
             Body: buffer,
             ContentType: contentType,
           })
         );
-
-        return {
-          url: this.resolvePublicUrl(uniqueKey),
-          fileKey: uniqueKey,
-          sizeBytes: buffer.length,
-          contentType,
-        };
-      } catch (err: any) {
-        console.error("Cloudflare R2 upload failed, attempting fallback:", err.message);
+      } catch (err) {
+        // Reported, not hidden behind local disk: on Vercel that file would vanish.
+        log("error", "R2 upload failed", errorFields(err));
+        throw storageUnavailable();
       }
+    } else if (isProduction) {
+      log("error", "R2 credentials are not configured");
+      throw storageUnavailable();
+    } else {
+      const localPath = localUploadPath(fileKey);
+      await fs.promises.mkdir(path.dirname(localPath), { recursive: true });
+      await fs.promises.writeFile(localPath, buffer);
     }
 
-    // 2. Vercel Blob Upload Fallback
-    if (process.env.BLOB_READ_WRITE_TOKEN) {
-      try {
-        const response = await fetch(`https://blob.vercel-storage.com/${uniqueKey}`, {
-          method: "PUT",
-          headers: {
-            Authorization: `Bearer ${process.env.BLOB_READ_WRITE_TOKEN}`,
-            "x-content-type": contentType,
-            "x-add-random-suffix": "1",
-          },
-          body: buffer,
-        });
-
-        if (!response.ok) {
-          const errText = await response.text();
-          throw new Error(`Vercel Blob error (${response.status}): ${errText}`);
-        }
-
-        const data = (await response.json()) as { url: string; pathname?: string };
-        return {
-          url: data.url,
-          fileKey: uniqueKey,
-          sizeBytes: buffer.length,
-          contentType,
-        };
-      } catch (err: any) {
-        console.error("Vercel Blob upload failed, falling back to local storage:", err.message);
-      }
-    }
-
-    // 3. Local Disk Storage Fallback
-    const uploadsDir = path.join(process.cwd(), "uploads", type);
-    await fs.promises.mkdir(uploadsDir, { recursive: true });
-
-    const localFilePath = path.join(process.cwd(), "uploads", uniqueKey);
-    await fs.promises.writeFile(localFilePath, buffer);
-
-    const publicUrl = `/uploads/${uniqueKey}`;
-
-    return {
-      url: publicUrl,
-      fileKey: uniqueKey,
-      sizeBytes: buffer.length,
-      contentType,
-    };
+    return { url: this.resolveUrl(fileKey), fileKey, sizeBytes: buffer.length, contentType };
   }
 
   /**
-   * Generates a pre-signed or direct upload metadata descriptor for clients.
-   * If Cloudflare R2 is configured with credentials, generates an S3 pre-signed PUT URL.
+   * Creates a pre-signed PUT URL. The size and type are part of the signature, so storage
+   * refuses an upload that doesn't match what was declared here.
    */
   static async getUploadMetadata(options: {
-    type: "receipts" | "avatars";
+    type: UploadType;
     filename?: string;
     contentType?: string;
-    sizeBytes?: number;
+    sizeBytes: number;
   }) {
-    const { type, filename, contentType, sizeBytes } = options;
-
-    if (sizeBytes && sizeBytes > MAX_BYTES) {
+    const contentType = options.contentType ?? "image/jpeg";
+    if (options.sizeBytes > MAX_BYTES) {
       throw ApiError.badRequest(
-        `File size exceeds 500 KB limit (${sizeBytes} bytes)`,
+        `File size exceeds ${MAX_LABEL} limit (${options.sizeBytes} bytes)`,
         "FILE_TOO_LARGE"
       );
     }
-
-    if (contentType && !ALLOWED_MIME_TYPES.includes(contentType)) {
+    if (!ALLOWED_MIME_TYPES.includes(contentType)) {
       throw ApiError.badRequest(
         `Only JPEG, PNG, and WebP are accepted (received: ${contentType})`,
         "INVALID_FILE_TYPE"
       );
     }
 
-    const mime = contentType || "image/jpeg";
-    const ext = mime === "image/png" ? ".png" : mime === "image/webp" ? ".webp" : ".jpg";
-    const cleanFilename = filename ? path.basename(filename).replace(/[^a-zA-Z0-9.-]/g, "_") : `photo${ext}`;
-    const uniqueKey = `${type}/${crypto.randomBytes(12).toString("hex")}-${cleanFilename}`;
-
     const s3 = this.getS3Client();
-    const r2Config = this.getR2Config();
-
-    let uploadUrl: string;
-    const publicUrl = this.resolvePublicUrl(uniqueKey);
-
-    if (s3 && r2Config.bucket) {
-      try {
-        const command = new PutObjectCommand({
-          Bucket: r2Config.bucket,
-          Key: uniqueKey,
-          ContentType: mime,
-        });
-        uploadUrl = await getSignedUrl(s3, command, { expiresIn: 3600 });
-      } catch (err: any) {
-        console.error("Failed to generate R2 pre-signed URL:", err.message);
-        uploadUrl = `/uploads/${uniqueKey}`;
-      }
-    } else if (process.env.BLOB_READ_WRITE_TOKEN) {
-      uploadUrl = `https://blob.vercel-storage.com/${uniqueKey}`;
-    } else {
-      uploadUrl = `/uploads/${uniqueKey}`;
+    if (!s3) {
+      throw new ApiError(
+        503,
+        "STORAGE_UNAVAILABLE",
+        "Signed uploads need R2 credentials. Without them, use /uploads/direct."
+      );
     }
-
+    const fileKey = newKey(options.type, contentType, options.filename);
+    const command = new PutObjectCommand({
+      Bucket: this.getR2Config().bucket,
+      Key: fileKey,
+      ContentType: contentType,
+      ContentLength: options.sizeBytes,
+    });
     return {
-      uploadUrl,
-      fileKey: uniqueKey,
-      publicUrl,
+      uploadUrl: await getSignedUrl(s3, command, {
+        expiresIn: 600,
+        signableHeaders: new Set(["content-type", "content-length", "host"]),
+      }),
+      fileKey,
+      publicUrl: this.resolveUrl(fileKey),
       maxSizeBytes: MAX_BYTES,
       allowedTypes: ALLOWED_MIME_TYPES,
     };
+  }
+
+  /** A short-lived R2 download URL, or null when files are on local disk. */
+  static async getDownloadUrl(fileKey: string): Promise<string | null> {
+    const s3 = this.getS3Client();
+    if (!s3) return null;
+    return getSignedUrl(
+      s3,
+      new GetObjectCommand({
+        Bucket: this.getR2Config().bucket,
+        Key: fileKey,
+        ResponseContentType: contentTypeOf(fileKey),
+      }),
+      { expiresIn: 300 }
+    );
   }
 
   /**
    * Retrieve a file stream from Cloudflare R2 (or null if not found or R2 not configured).
    */
   static async getFile(fileKey: string): Promise<{
-    stream: any;
+    stream: Readable;
     contentType?: string;
     contentLength?: number;
   } | null> {
@@ -320,12 +308,14 @@ export class UploadService {
       );
 
       return {
-        stream: response.Body,
+        stream: response.Body as Readable,
         contentType: response.ContentType,
         contentLength: response.ContentLength,
       };
-    } catch {
-      return null;
+    } catch (err) {
+      if ((err as Error).name === "NoSuchKey") return null;
+      log("error", "R2 download failed", errorFields(err));
+      throw storageUnavailable();
     }
   }
 
@@ -346,12 +336,12 @@ export class UploadService {
           })
         );
         deleted = true;
-      } catch (err: any) {
-        console.error(`Failed to delete file from R2 (${fileKey}):`, err.message);
+      } catch (err) {
+        log("error", "R2 delete failed", { fileKey, ...errorFields(err) });
       }
     }
 
-    const localFilePath = path.join(process.cwd(), "uploads", fileKey);
+    const localFilePath = localUploadPath(fileKey);
     if (fs.existsSync(localFilePath)) {
       try {
         await fs.promises.unlink(localFilePath);

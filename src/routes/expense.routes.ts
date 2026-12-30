@@ -1,159 +1,103 @@
 import { Router } from "express";
 import { z } from "zod";
-import { ExpenseService } from "../services/expense.service.js";
+import { ApiError } from "../errors.js";
+import { handle, idempotencyKey, uuidParams } from "../lib/http.js";
+import { createOnce } from "../lib/idempotency.js";
+import { signReceiptUrl } from "../lib/receipt-links.js";
+import { requireHouseholdMember } from "../middleware/auth.js";
 import { validate } from "../middleware/validate.js";
-import { requireAuth, requireHouseholdMember } from "../middleware/auth.js";
+import * as schemas from "../schemas.js";
+import { ExpenseService } from "../services/expense.service.js";
+import { Notifications } from "../services/notification.service.js";
 
 export const expenseRouter = Router();
+uuidParams(expenseRouter, "householdId", "id");
 
-expenseRouter.use(requireAuth);
+const reasonSchema = z.object({ reason: z.string().max(1000).optional() });
+const commentSchema = z.object({ body: z.string().min(1).max(1000) });
 
-const participantSchema = z.object({
-  userId: z.string().uuid(),
-  exactMinor: z.union([z.number(), z.string(), z.bigint()]).optional(),
-  percentage: z.number().optional(),
-  shares: z.number().optional(),
-});
-
-const urlOrPathSchema = z.string().refine(
-  (val) => val.startsWith("/") || /^https?:\/\//i.test(val),
-  { message: "Must be a valid URL or path starting with '/'" }
-);
-
-const createExpenseSchema = z.object({
-  householdId: z.string().uuid().optional(),
-  payerId: z.string().uuid(),
-  title: z.string().min(1).max(200),
-  notes: z.string().max(1000).optional(),
-  amountMinor: z.union([z.number(), z.string(), z.bigint()]),
-  currency: z.string().length(3).optional(),
-  category: z.string().max(50).optional(),
-  expenseDate: z.string().datetime().optional(),
-  splitMethod: z.enum(["equal", "exact", "percentage", "shares"]).default("equal"),
-  participants: z.array(participantSchema).min(1),
-  receiptUrl: urlOrPathSchema.optional(),
-});
-
-const updateExpenseSchema = z.object({
-  title: z.string().min(1).max(200).optional(),
-  notes: z.string().max(1000).optional(),
-  amountMinor: z.union([z.number(), z.string(), z.bigint()]).optional(),
-  category: z.string().max(50).optional(),
-  expenseDate: z.string().datetime().optional(),
-  splitMethod: z.enum(["equal", "exact", "percentage", "shares"]).optional(),
-  participants: z.array(participantSchema).optional(),
-  receiptUrl: urlOrPathSchema.optional(),
-  baseVersion: z.number().int().positive(),
-});
-
-const commentSchema = z.object({
-  body: z.string().min(1).max(1000),
-});
-
-// Create expense within household
 expenseRouter.post(
   "/households/:householdId/expenses",
-  requireHouseholdMember("householdId"),
-  validate({ body: createExpenseSchema }),
-  async (req, res, next) => {
-    try {
-      const expense = await ExpenseService.createExpense({
-        ...req.body,
-        householdId: req.params.householdId as string,
-        createdBy: req.user!.id,
-      });
-      res.status(201).json(expense);
-    } catch (error) {
-      next(error);
-    }
-  }
+  requireHouseholdMember(),
+  validate({ body: schemas.createExpense }),
+  handle(async (req, res) => {
+    const createdBy = req.user!.id;
+    const input = { ...req.body, householdId: req.params.householdId as string, createdBy };
+    const { replayed, result } = await createOnce(createdBy, idempotencyKey(req), ["expense", input], (tx) =>
+      ExpenseService.createExpense(input, tx)
+    );
+    if (!replayed) Notifications.expenseCreated(result, createdBy);
+    res.status(201).json(result);
+  })
 );
 
-// List expenses within household
 expenseRouter.get(
   "/households/:householdId/expenses",
-  requireHouseholdMember("householdId"),
-  async (req, res, next) => {
-    try {
-      const expenses = await ExpenseService.listExpenses(req.params.householdId as string, {
-        category: req.query.category as string,
-        status: req.query.status as any,
-        limit: req.query.limit ? parseInt(req.query.limit as string) : undefined,
-        offset: req.query.offset ? parseInt(req.query.offset as string) : undefined,
-      });
-      res.json(expenses);
-    } catch (error) {
-      next(error);
-    }
-  }
+  requireHouseholdMember(),
+  validate({ query: schemas.listExpenses }),
+  handle(async (req, res) =>
+    res.json(
+      await ExpenseService.listExpenses(
+        req.params.householdId as string,
+        req.query as unknown as schemas.ListExpenses
+      )
+    )
+  )
 );
 
-// Detail of single expense
-expenseRouter.get("/expenses/:id", async (req, res, next) => {
-  try {
-    const expense = await ExpenseService.getExpense(req.params.id as string);
-    res.json(expense);
-  } catch (error) {
-    next(error);
-  }
-});
+expenseRouter.get(
+  "/expenses/:id",
+  handle(async (req, res) => res.json(await ExpenseService.getExpense(req.params.id as string, req.user!.id)))
+);
 
-// Update expense with optimistic concurrency check
+/** A fresh receipt link, for clients whose cached one has expired. */
+expenseRouter.get(
+  "/expenses/:id/receipt",
+  handle(async (req, res) => {
+    const { receiptUrl } = await ExpenseService.getExpense(req.params.id as string, req.user!.id);
+    if (!receiptUrl) throw ApiError.notFound("This expense has no receipt");
+    res.json({ url: signReceiptUrl(receiptUrl) });
+  })
+);
+
 expenseRouter.patch(
   "/expenses/:id",
-  validate({ body: updateExpenseSchema }),
-  async (req, res, next) => {
-    try {
-      const updated = await ExpenseService.updateExpense(
-        req.params.id as string,
-        req.user!.id,
-        req.body
-      );
-      res.json(updated);
-    } catch (error) {
-      next(error);
-    }
-  }
+  validate({ body: schemas.updateExpense }),
+  handle(async (req, res) =>
+    res.json(await ExpenseService.updateExpense(req.params.id as string, req.user!.id, req.body))
+  )
 );
 
-// Cancel expense
-expenseRouter.post("/expenses/:id/cancel", async (req, res, next) => {
-  try {
-    const cancelled = await ExpenseService.cancelExpense(req.params.id as string, req.user!.id);
-    res.json(cancelled);
-  } catch (error) {
-    next(error);
-  }
-});
+expenseRouter.post(
+  "/expenses/:id/cancel",
+  handle(async (req, res) => res.json(await ExpenseService.cancelExpense(req.params.id as string, req.user!.id)))
+);
 
-// Dispute expense
-expenseRouter.post("/expenses/:id/dispute", async (req, res, next) => {
-  try {
-    const disputed = await ExpenseService.disputeExpense(
-      req.params.id as string,
-      req.user!.id,
-      req.body.reason
-    );
-    res.json(disputed);
-  } catch (error) {
-    next(error);
-  }
-});
+expenseRouter.post(
+  "/expenses/:id/dispute",
+  validate({ body: reasonSchema }),
+  handle(async (req, res) => {
+    const actorId = req.user!.id;
+    const expense = await ExpenseService.disputeExpense(req.params.id as string, actorId, req.body.reason);
+    Notifications.expenseDisputed(expense, actorId);
+    res.json(expense);
+  })
+);
 
-// Add comment to expense
+expenseRouter.post(
+  "/expenses/:id/resolve",
+  validate({ body: reasonSchema }),
+  handle(async (req, res) =>
+    res.json(await ExpenseService.resolveDispute(req.params.id as string, req.user!.id, req.body.reason))
+  )
+);
+
 expenseRouter.post(
   "/expenses/:id/comments",
   validate({ body: commentSchema }),
-  async (req, res, next) => {
-    try {
-      const comment = await ExpenseService.addComment(
-        req.params.id as string,
-        req.user!.id,
-        req.body.body
-      );
-      res.status(201).json(comment);
-    } catch (error) {
-      next(error);
-    }
-  }
+  handle(async (req, res) =>
+    res
+      .status(201)
+      .json(await ExpenseService.addComment(req.params.id as string, req.user!.id, req.body.body))
+  )
 );

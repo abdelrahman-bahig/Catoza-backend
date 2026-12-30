@@ -1,89 +1,35 @@
-import { ExpenseRecord, SettlementRecord, UserBalance } from "./types.js";
+import { ExpenseRecord, SettlementRecord, UserBalance, UserTotals } from "./types.js";
+
+const emptyTotals = (userId: string): UserTotals => ({
+  userId,
+  paidMinor: 0n,
+  owedSharesMinor: 0n,
+  settlementsSentMinor: 0n,
+  settlementsReceivedMinor: 0n,
+});
 
 /**
- * Computes net balances for all members in a household.
+ * Turns per-user totals into net balances.
  *
- * Formula for each user:
  *   netBalance = paid - owed_shares + settlements_sent - settlements_received
  *
- * Meaning:
- * - netBalance > 0: user is a creditor (is owed money)
- * - netBalance < 0: user is a debtor (owes money)
- * - netBalance === 0: settled
- *
- * Invariants:
- * 1. Only active expenses are included.
- * 2. Only confirmed settlements are included.
- * 3. The sum of all net balances across the household strictly equals zero.
+ * Positive means the user is owed money, negative means they owe it. Throws unless the
+ * balances sum to exactly zero. Members without any activity are included with zeros.
  */
-export function computeHouseholdBalances(
+export function balancesFromTotals(
   memberIds: string[],
-  expenses: ExpenseRecord[],
-  settlements: SettlementRecord[]
+  totals: Iterable<UserTotals>
 ): Map<string, UserBalance> {
-  const balanceMap = new Map<string, UserBalance>();
+  const byUser = new Map(memberIds.map((id) => [id, emptyTotals(id)]));
+  for (const t of totals) byUser.set(t.userId, t);
 
-  for (const id of memberIds) {
-    balanceMap.set(id, {
-      userId: id,
-      paidMinor: 0n,
-      owedSharesMinor: 0n,
-      settlementsSentMinor: 0n,
-      settlementsReceivedMinor: 0n,
-      netBalanceMinor: 0n,
-    });
-  }
-
-  const getOrCreate = (userId: string): UserBalance => {
-    let b = balanceMap.get(userId);
-    if (!b) {
-      b = {
-        userId,
-        paidMinor: 0n,
-        owedSharesMinor: 0n,
-        settlementsSentMinor: 0n,
-        settlementsReceivedMinor: 0n,
-        netBalanceMinor: 0n,
-      };
-      balanceMap.set(userId, b);
-    }
-    return b;
-  };
-
-  // 1. Process active expenses
-  for (const expense of expenses) {
-    if (expense.status !== "active") {
-      continue;
-    }
-
-    const payer = getOrCreate(expense.payerId);
-    payer.paidMinor += expense.amountMinor;
-
-    for (const share of expense.shares) {
-      const debtor = getOrCreate(share.userId);
-      debtor.owedSharesMinor += share.shareMinor;
-    }
-  }
-
-  // 2. Process confirmed settlements
-  for (const settlement of settlements) {
-    if (settlement.status !== "confirmed") {
-      continue;
-    }
-
-    const sender = getOrCreate(settlement.fromUser);
-    sender.settlementsSentMinor += settlement.amountMinor;
-
-    const receiver = getOrCreate(settlement.toUser);
-    receiver.settlementsReceivedMinor += settlement.amountMinor;
-  }
-
-  // 3. Compute net balance
+  const balances = new Map<string, UserBalance>();
   let totalNet = 0n;
-  for (const b of balanceMap.values()) {
-    b.netBalanceMinor =
-      b.paidMinor - b.owedSharesMinor + b.settlementsSentMinor - b.settlementsReceivedMinor;
-    totalNet += b.netBalanceMinor;
+  for (const [userId, t] of byUser) {
+    const netBalanceMinor =
+      t.paidMinor - t.owedSharesMinor + t.settlementsSentMinor - t.settlementsReceivedMinor;
+    totalNet += netBalanceMinor;
+    balances.set(userId, { ...t, netBalanceMinor });
   }
 
   if (totalNet !== 0n) {
@@ -91,6 +37,37 @@ export function computeHouseholdBalances(
       `Ledger invariant violated: sum of all balances (${totalNet}) does not equal 0`
     );
   }
+  return balances;
+}
 
-  return balanceMap;
+/**
+ * Reference implementation over individual records. The API sums in SQL (see BalanceService);
+ * tests check that both agree. Only active expenses and confirmed settlements count.
+ */
+export function computeHouseholdBalances(
+  memberIds: string[],
+  expenses: ExpenseRecord[],
+  settlements: SettlementRecord[]
+): Map<string, UserBalance> {
+  const totals = new Map<string, UserTotals>();
+  const totalsFor = (userId: string) => {
+    let t = totals.get(userId);
+    if (!t) totals.set(userId, (t = emptyTotals(userId)));
+    return t;
+  };
+
+  for (const expense of expenses) {
+    if (expense.status !== "active") continue;
+    totalsFor(expense.payerId).paidMinor += expense.amountMinor;
+    for (const share of expense.shares) {
+      totalsFor(share.userId).owedSharesMinor += share.shareMinor;
+    }
+  }
+  for (const settlement of settlements) {
+    if (settlement.status !== "confirmed") continue;
+    totalsFor(settlement.fromUser).settlementsSentMinor += settlement.amountMinor;
+    totalsFor(settlement.toUser).settlementsReceivedMinor += settlement.amountMinor;
+  }
+
+  return balancesFromTotals(memberIds, totals.values());
 }

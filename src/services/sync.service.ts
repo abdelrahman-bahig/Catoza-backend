@@ -1,17 +1,34 @@
-import crypto from "crypto";
+import { and, asc, eq, gt, inArray, isNull, ne, sql, SQL } from "drizzle-orm";
+import { z } from "zod";
 import {
-  db,
-  syncOperations,
+  awayPeriods,
   changeLog,
+  choreAssignments,
+  chores,
+  db,
+  Executor,
   expenses,
-  expenseShares,
-  settlements,
-  notes,
-  shoppingItems,
+  households,
   memberships,
+  notes,
+  polls,
+  recurringTemplates,
+  settlements,
+  shoppingItems,
+  Tx,
+  users,
 } from "../db/index.js";
-import { eq, and, gt, sql, inArray } from "drizzle-orm";
-import { calculateShares, ParticipantShareInput, SplitMethod } from "../domain/index.js";
+import { ApiError, toApiError } from "../errors.js";
+import { EntityType } from "../lib/access.js";
+import { runOnce } from "../lib/idempotency.js";
+import { errorFields, log } from "../lib/log.js";
+import * as schemas from "../schemas.js";
+import { ExpenseService, withShares } from "./expense.service.js";
+import { HouseholdLifeService, noteReadableBy, withOptions } from "./household-life.service.js";
+import { householdColumns } from "./household.service.js";
+import { Notifications } from "./notification.service.js";
+import { presentRecurring } from "./recurring.service.js";
+import { SettlementService } from "./settlement.service.js";
 
 export interface SyncPushOperation {
   operationId: string;
@@ -26,306 +43,391 @@ export interface SyncPushOperation {
 export interface SyncOpResult {
   operationId: string;
   status: "applied" | "duplicate" | "conflict" | "rejected";
+  code?: string;
   error?: string;
+  /** True when the server failed rather than refused: keep the operation and send it again. */
+  retryable?: boolean;
   version?: number;
   serverEntity?: unknown;
 }
 
-function hashPayload(payload: unknown): string {
-  return crypto.createHash("sha256").update(JSON.stringify(payload)).digest("hex");
+type Entity = { id: string; householdId: string; version: number };
+
+const PULL_LIMIT = 100;
+const SNAPSHOT_EXPENSES = 500;
+
+/** Offline clients often send unset fields as null; on create that means "use the default". */
+const withoutNulls = (payload: Record<string, unknown>) =>
+  Object.fromEntries(Object.entries(payload).filter(([, value]) => value !== null));
+
+const settlementDecision = z.object({ status: z.enum(["confirmed", "rejected"]) });
+
+/** Applies one operation through the same services and validation as the REST routes. */
+async function apply(tx: Tx, userId: string, op: SyncPushOperation): Promise<Entity> {
+  const { householdId, entityId: id, baseVersion, payload } = op;
+  switch (`${op.entityType}:${op.op}` as const) {
+    case "expense:create": {
+      const defaults = { payerId: userId, title: "Untitled Expense" };
+      const input = schemas.createExpense.parse({ ...defaults, ...withoutNulls(payload) });
+      return ExpenseService.createExpense({ ...input, id, householdId, createdBy: userId }, tx);
+    }
+    case "expense:update":
+      return ExpenseService.updateExpense(id, userId, schemas.updateExpense.parse({ ...payload, baseVersion }), tx);
+    case "expense:delete": // the ledger keeps history, so deleting an expense cancels it
+      return ExpenseService.cancelExpense(id, userId, tx, baseVersion);
+
+    case "settlement:create": {
+      const input = schemas.createSettlement.parse(withoutNulls(payload));
+      return SettlementService.createSettlement({ ...input, id, householdId, createdBy: userId }, tx);
+    }
+    case "settlement:update": {
+      const { status } = settlementDecision.parse(payload);
+      return status === "confirmed"
+        ? SettlementService.confirmSettlement(id, userId, tx)
+        : SettlementService.rejectSettlement(id, userId, tx);
+    }
+    case "settlement:delete":
+      return SettlementService.rejectSettlement(id, userId, tx);
+
+    case "note:create": {
+      const input = schemas.createNote.parse(withoutNulls(payload));
+      return HouseholdLifeService.createNote({ ...input, id, householdId, authorId: userId }, tx);
+    }
+    case "note:update":
+      return HouseholdLifeService.updateNote(id, userId, schemas.updateNote.parse({ ...payload, baseVersion }), tx);
+    case "note:delete":
+      return HouseholdLifeService.deleteNote(id, userId, tx, baseVersion);
+
+    case "shopping_item:create": {
+      const input = schemas.createShoppingItem.parse(withoutNulls(payload));
+      return HouseholdLifeService.addShoppingItem({ ...input, id, householdId, addedBy: userId }, tx);
+    }
+    case "shopping_item:update": {
+      const data = schemas.updateShoppingItem.parse({ ...payload, baseVersion });
+      return HouseholdLifeService.updateShoppingItem(id, userId, data, tx);
+    }
+    case "shopping_item:delete":
+      return HouseholdLifeService.deleteShoppingItem(id, userId, tx);
+  }
 }
 
+/**
+ * Loads the current state of entities as the user may see them. Both pull and snapshot use
+ * this, so an entity always has the same shape. `where` picks the rows; deleted ones are left out.
+ */
+const loaders: Record<
+  EntityType,
+  (ex: Executor, userId: string, pick: { ids: string[] } | { householdId: string }) => Promise<{ id: string }[]>
+> = {
+  household: (ex, _u, pick) =>
+    ex
+      .select(householdColumns)
+      .from(households)
+      .where("ids" in pick ? inArray(households.id, pick.ids) : eq(households.id, pick.householdId)),
+  membership: (ex, _u, pick) =>
+    ex
+      .select({
+        id: memberships.id,
+        householdId: memberships.householdId,
+        userId: memberships.userId,
+        role: memberships.role,
+        status: memberships.status,
+        version: memberships.version,
+        joinedAt: memberships.joinedAt,
+        displayName: users.displayName,
+        email: users.email,
+        avatarUrl: users.avatarUrl,
+        instapayLink: users.instapayLink,
+        instapayUsername: users.instapayUsername,
+      })
+      .from(memberships)
+      .innerJoin(users, eq(memberships.userId, users.id))
+      .where(picked(pick, memberships)),
+  expense: async (ex, _u, pick) =>
+    withShares(ex, await ex.select().from(expenses).where(and(picked(pick, expenses), isNull(expenses.deletedAt)))),
+  settlement: (ex, _u, pick) => ex.select().from(settlements).where(picked(pick, settlements)),
+  note: (ex, userId, pick) =>
+    ex
+      .select()
+      .from(notes)
+      .where(and(picked(pick, notes), isNull(notes.deletedAt), noteReadableBy(userId))),
+  shopping_item: (ex, _u, pick) =>
+    ex
+      .select()
+      .from(shoppingItems)
+      .where(and(picked(pick, shoppingItems), isNull(shoppingItems.deletedAt))),
+  chore: (ex, _u, pick) => ex.select().from(chores).where(picked(pick, chores)),
+  chore_assignment: async (ex, _u, pick) =>
+    (
+      await ex
+        .select({ assignment: choreAssignments, householdId: chores.householdId })
+        .from(choreAssignments)
+        .innerJoin(chores, eq(choreAssignments.choreId, chores.id))
+        .where(
+          "ids" in pick
+            ? inArray(choreAssignments.id, pick.ids)
+            : and(
+                eq(chores.householdId, pick.householdId),
+                // Finished chores older than this only matter as history, which has its own endpoint.
+                sql`(${choreAssignments.status} = 'pending' OR ${choreAssignments.updatedAt} > now() - interval '90 days')`
+              )
+        )
+    ).map((r) => ({ ...r.assignment, householdId: r.householdId })),
+  poll: async (ex, _u, pick) => withOptions(ex, await ex.select().from(polls).where(picked(pick, polls))),
+  away_period: (ex, _u, pick) => ex.select().from(awayPeriods).where(picked(pick, awayPeriods)),
+  recurring_template: async (ex, _u, pick) =>
+    (
+      await ex
+        .select()
+        .from(recurringTemplates)
+        .where(and(picked(pick, recurringTemplates), isNull(recurringTemplates.deletedAt)))
+    ).map(presentRecurring),
+};
+
+type HouseholdTable =
+  | typeof memberships
+  | typeof expenses
+  | typeof settlements
+  | typeof notes
+  | typeof shoppingItems
+  | typeof chores
+  | typeof polls
+  | typeof awayPeriods
+  | typeof recurringTemplates;
+
+function picked(pick: { ids: string[] } | { householdId: string }, table: HouseholdTable): SQL {
+  return "ids" in pick ? inArray(table.id, pick.ids) : eq(table.householdId, pick.householdId);
+}
+
+/**
+ * Sequence numbers are handed out before commit, so a higher one can become visible first.
+ * Only rows older than every open transaction are safe to move a cursor past. The age check
+ * covers databases restored elsewhere, where stored transaction ids mean nothing.
+ */
+const settled = sql`(${changeLog.txid} < pg_snapshot_xmin(pg_current_snapshot())
+  OR ${changeLog.txid} IS NULL
+  OR ${changeLog.createdAt} < now() - interval '5 minutes')`;
+
 export class SyncService {
+  /** Applies operations in order. Each stands alone, so one bad operation never blocks the rest. */
   static async push(userId: string, operations: SyncPushOperation[]): Promise<SyncOpResult[]> {
-    if (operations.length > 50) {
-      throw new Error("Batch size limit exceeded (max 50 operations per push)");
-    }
-
-    const results: SyncOpResult[] = [];
-
-    // Process each op independently so one bad op never blocks the others
-    for (const op of operations) {
-      try {
-        const payloadHash = hashPayload(op.payload);
-
-        // 1. Idempotency check in sync_operations
-        const [existingOp] = await db
-          .select()
-          .from(syncOperations)
-          .where(
-            and(
-              eq(syncOperations.userId, userId),
-              eq(syncOperations.operationId, op.operationId)
-            )
-          )
-          .limit(1);
-
-        if (existingOp) {
-          if (existingOp.payloadHash === payloadHash) {
-            results.push({
-              operationId: op.operationId,
-              status: "duplicate",
-              serverEntity: existingOp.resultJson,
-            });
-            continue;
-          } else {
-            results.push({
-              operationId: op.operationId,
-              status: "rejected",
-              error: "operationId reused with different payload",
-            });
-            continue;
-          }
-        }
-
-        // 2. Check membership
-        const [membership] = await db
-          .select()
+    const householdIds = [...new Set(operations.map((op) => op.householdId))];
+    const joined = householdIds.length
+      ? await db
+          .select({ householdId: memberships.householdId })
           .from(memberships)
           .where(
             and(
-              eq(memberships.householdId, op.householdId),
-              eq(memberships.userId, userId)
+              eq(memberships.userId, userId),
+              inArray(memberships.householdId, householdIds),
+              ne(memberships.status, "left")
             )
           )
-          .limit(1);
+      : [];
+    const allowed = new Set(joined.map((m) => m.householdId));
 
-        if (!membership || membership.status === "left") {
-          results.push({
-            operationId: op.operationId,
-            status: "rejected",
-            error: "User is not an active member of this household",
-          });
-          continue;
-        }
-
-        // 3. Apply operation in its own transaction
-        const result = await db.transaction(async (tx) => {
-          let serverVersion = 1;
-          let appliedData: unknown = null;
-
-          if (op.entityType === "expense") {
-            if (op.op === "create") {
-              const amountMinor = BigInt(op.payload.amountMinor as string | number);
-              const splitMethod = (op.payload.splitMethod as SplitMethod) || "equal";
-              const participants = (op.payload.participants as ParticipantShareInput[]) || [];
-              const shares = calculateShares(amountMinor, splitMethod, participants);
-
-              const [newExp] = await tx
-                .insert(expenses)
-                .values({
-                  id: op.entityId,
-                  householdId: op.householdId,
-                  payerId: (op.payload.payerId as string) || userId,
-                  createdBy: userId,
-                  title: (op.payload.title as string) || "Untitled Expense",
-                  notes: (op.payload.notes as string) || null,
-                  amountMinor,
-                  category: (op.payload.category as string) || "general",
-                  expenseDate: op.payload.expenseDate ? new Date(op.payload.expenseDate as string) : new Date(),
-                  splitMethod,
-                  version: 1,
-                  status: "active",
-                })
-                .onConflictDoNothing()
-                .returning();
-
-              if (!newExp) {
-                // Already created
-                const [cur] = await tx.select().from(expenses).where(eq(expenses.id, op.entityId));
-                appliedData = cur;
-                serverVersion = cur.version;
-              } else {
-                await tx.insert(expenseShares).values(
-                  shares.map((s) => ({
-                    expenseId: newExp.id,
-                    userId: s.userId,
-                    shareMinor: s.shareMinor,
-                  }))
-                );
-                appliedData = newExp;
-                serverVersion = newExp.version;
-              }
-            } else if (op.op === "update") {
-              const [curr] = await tx.select().from(expenses).where(eq(expenses.id, op.entityId));
-              if (!curr) {
-                return { status: "rejected" as const, error: "Expense not found" };
-              }
-              if (curr.version !== op.baseVersion) {
-                return { status: "conflict" as const, serverEntity: curr, version: curr.version };
-              }
-              const [upd] = await tx
-                .update(expenses)
-                .set({
-                  title: (op.payload.title as string) || curr.title,
-                  version: curr.version + 1,
-                  updatedAt: new Date(),
-                })
-                .where(eq(expenses.id, op.entityId))
-                .returning();
-
-              appliedData = upd;
-              serverVersion = upd.version;
-            }
-          } else if (op.entityType === "note") {
-            if (op.op === "create") {
-              const [note] = await tx
-                .insert(notes)
-                .values({
-                  id: op.entityId,
-                  householdId: op.householdId,
-                  authorId: userId,
-                  title: (op.payload.title as string) || null,
-                  body: (op.payload.body as string) || "",
-                  version: 1,
-                })
-                .onConflictDoNothing()
-                .returning();
-
-              appliedData = note;
-              serverVersion = note ? note.version : 1;
-            } else if (op.op === "update") {
-              const [curr] = await tx.select().from(notes).where(eq(notes.id, op.entityId));
-              if (!curr) return { status: "rejected" as const, error: "Note not found" };
-              if (curr.version !== op.baseVersion) {
-                return { status: "conflict" as const, serverEntity: curr, version: curr.version };
-              }
-              const [upd] = await tx
-                .update(notes)
-                .set({
-                  body: (op.payload.body as string) || curr.body,
-                  version: curr.version + 1,
-                  updatedAt: new Date(),
-                })
-                .where(eq(notes.id, op.entityId))
-                .returning();
-              appliedData = upd;
-              serverVersion = upd.version;
-            }
-          } else if (op.entityType === "shopping_item") {
-            if (op.op === "create") {
-              const [item] = await tx
-                .insert(shoppingItems)
-                .values({
-                  id: op.entityId,
-                  householdId: op.householdId,
-                  name: (op.payload.name as string) || "Item",
-                  qty: (op.payload.qty as string) || "1",
-                  addedBy: userId,
-                  version: 1,
-                })
-                .onConflictDoNothing()
-                .returning();
-
-              appliedData = item;
-              serverVersion = item ? item.version : 1;
-            } else if (op.op === "update") {
-              const [curr] = await tx.select().from(shoppingItems).where(eq(shoppingItems.id, op.entityId));
-              if (!curr) return { status: "rejected" as const, error: "Shopping item not found" };
-              // Shopping items rule from spec: "bought" wins over "edited"
-              const isBought = op.payload.isBought === true;
-              const [upd] = await tx
-                .update(shoppingItems)
-                .set({
-                  ...(isBought && { boughtBy: userId, boughtAt: new Date() }),
-                  version: curr.version + 1,
-                  updatedAt: new Date(),
-                })
-                .where(eq(shoppingItems.id, op.entityId))
-                .returning();
-              appliedData = upd;
-              serverVersion = upd.version;
-            }
-          }
-
-          // Append to change_log
-          await tx.insert(changeLog).values({
-            householdId: op.householdId,
-            entityType: op.entityType,
-            entityId: op.entityId,
-            op: op.op === "delete" ? "delete" : "upsert",
-            version: serverVersion,
-          });
-
-          // Store in sync_operations for idempotency
-          await tx.insert(syncOperations).values({
-            userId,
-            operationId: op.operationId,
-            payloadHash,
-            resultJson: appliedData || { success: true },
-          });
-
-          return {
-            status: "applied" as const,
-            version: serverVersion,
-            serverEntity: appliedData,
-          };
-        });
-
+    const results: SyncOpResult[] = [];
+    for (const op of operations) {
+      const { operationId } = op;
+      if (!allowed.has(op.householdId)) {
         results.push({
-          operationId: op.operationId,
-          status: result.status,
-          version: result.version,
-          serverEntity: result.serverEntity,
-          error: result.error,
-        });
-      } catch (err: any) {
-        results.push({
-          operationId: op.operationId,
+          operationId,
           status: "rejected",
-          error: err.message || "Failed to process operation",
+          code: "NOT_A_MEMBER",
+          error: "User is not an active member of this household",
         });
+        continue;
+      }
+      try {
+        const { operationId: _id, ...request } = op;
+        const { replayed, result } = await runOnce(userId, operationId, request, async (tx) => {
+          const entity = await apply(tx, userId, op);
+          // Access was checked against the entity's real household; the operation must name the same one.
+          if (entity.householdId !== op.householdId) throw ApiError.notFound();
+          return entity;
+        });
+        if (!replayed) this.notify(op, result, userId);
+        results.push({
+          operationId,
+          status: replayed ? "duplicate" : "applied",
+          version: result.version,
+          serverEntity: result,
+        });
+      } catch (err) {
+        results.push(this.failure(op, err));
       }
     }
-
     return results;
   }
 
-  static async pull(userId: string, cursorStr?: string) {
-    // 1. Get all households user is active in
-    const userMemberships = await db
+  private static notify(op: SyncPushOperation, entity: unknown, userId: string) {
+    const kind = `${op.entityType}:${op.op}`;
+    if (kind === "expense:create") {
+      Notifications.expenseCreated(entity as Parameters<typeof Notifications.expenseCreated>[0], userId);
+    } else if (kind === "note:create") {
+      Notifications.noteReceived(entity as Parameters<typeof Notifications.noteReceived>[0], userId);
+    } else if (op.entityType === "settlement") {
+      Notifications.settlement(entity as Parameters<typeof Notifications.settlement>[0], userId);
+    }
+  }
+
+  private static failure(op: SyncPushOperation, err: unknown): SyncOpResult {
+    const { operationId } = op;
+    const known = toApiError(err);
+    if (known?.code === "VERSION_CONFLICT") {
+      const { currentVersion, serverEntity } = known.details as { currentVersion: number; serverEntity: Entity };
+      // A stale id from another household must not reveal that entity.
+      if (serverEntity.householdId === op.householdId) {
+        return { operationId, status: "conflict", code: known.code, version: currentVersion, serverEntity };
+      }
+    }
+    if (known) return { operationId, status: "rejected", code: known.code, error: known.message };
+
+    log("error", "sync operation failed", { operationId, ...errorFields(err) });
+    return {
+      operationId,
+      status: "rejected",
+      code: "INTERNAL_ERROR",
+      error: "Failed to process operation",
+      retryable: true,
+    };
+  }
+
+  static async pull(userId: string, cursor: bigint) {
+    const joined = await db
       .select({ householdId: memberships.householdId })
       .from(memberships)
-      .where(and(eq(memberships.userId, userId), sql`${memberships.status} != 'left'`));
+      .where(and(eq(memberships.userId, userId), ne(memberships.status, "left")));
+    // Clients compare this with what they hold and drop households they are no longer in.
+    const householdIds = joined.map((m) => m.householdId);
+    const page = { changes: [] as unknown[], nextCursor: cursor.toString(), hasMore: false, householdIds };
+    if (householdIds.length === 0) return { ...page, resyncRequired: false };
 
-    if (userMemberships.length === 0) {
-      return { changes: [], nextCursor: "0", resyncRequired: false };
-    }
+    // One transaction, so the entities loaded are at least as new as the changes naming them.
+    return db.transaction(
+      async (tx) => {
+        const { rows: state } = await tx.execute<{ pruned: string }>(
+          sql`SELECT coalesce(max(pruned_through), 0)::text AS pruned FROM sync_state`
+        );
+        if (cursor < BigInt(state[0].pruned)) return { ...page, resyncRequired: true };
 
-    const householdIds = userMemberships.map((m) => m.householdId);
-    const cursor = cursorStr ? BigInt(cursorStr) : 0n;
+        const rows = await tx
+          .select({
+            seq: changeLog.seq,
+            householdId: changeLog.householdId,
+            entityType: changeLog.entityType,
+            entityId: changeLog.entityId,
+            op: changeLog.op,
+            version: changeLog.version,
+            createdAt: changeLog.createdAt,
+          })
+          .from(changeLog)
+          .where(and(inArray(changeLog.householdId, householdIds), gt(changeLog.seq, cursor), settled))
+          .orderBy(asc(changeLog.seq))
+          .limit(PULL_LIMIT);
+        if (rows.length === 0) return { ...page, resyncRequired: false };
 
-    // 2. Fetch changes with seq > cursor
-    const changes = await db
-      .select()
-      .from(changeLog)
-      .where(
-        and(
-          inArray(changeLog.householdId, householdIds),
-          gt(changeLog.seq, cursor)
-        )
-      )
-      .orderBy(changeLog.seq)
-      .limit(100);
+        // Only the latest change per entity matters, because `data` is its current state.
+        const latest = new Map(rows.map((r) => [`${r.entityType}:${r.entityId}`, r]));
+        const changes = [...latest.values()].sort((a, b) => (a.seq < b.seq ? -1 : 1));
 
-    const nextCursor =
-      changes.length > 0 ? changes[changes.length - 1].seq.toString() : cursor.toString();
+        const data = new Map<string, unknown>();
+        for (const [type, group] of Map.groupBy(changes, (c) => c.entityType as EntityType)) {
+          const load = loaders[type];
+          if (!load) continue;
+          for (const entity of await load(tx, userId, { ids: group.map((c) => c.entityId) })) {
+            data.set(`${type}:${entity.id}`, entity);
+          }
+        }
 
-    // Format changes with serialized seq
-    const serializedChanges = changes.map((c) => ({
-      seq: c.seq.toString(),
-      householdId: c.householdId,
-      entityType: c.entityType,
-      entityId: c.entityId,
-      op: c.op,
-      version: c.version,
-      createdAt: c.createdAt,
-    }));
+        // Joining a household exposes history from before the cursor, which only a snapshot has.
+        const justJoined = changes.some((c) => {
+          if (c.entityType !== "membership") return false;
+          const m = data.get(`membership:${c.entityId}`) as { userId: string; joinedAt: Date } | undefined;
+          return cursor > 0n && m?.userId === userId && m.joinedAt.getTime() === c.createdAt.getTime();
+        });
+        if (justJoined) return { ...page, resyncRequired: true };
 
-    return {
-      changes: serializedChanges,
-      nextCursor,
-      resyncRequired: false,
-    };
+        const hidden = await this.hiddenNotes(tx, userId, changes);
+        return {
+          ...page,
+          changes: changes
+            .filter((c) => !hidden.has(c.entityId))
+            .map((c) => {
+              const entity = data.get(`${c.entityType}:${c.entityId}`) ?? null;
+              return { ...c, op: entity ? "upsert" : "delete", data: entity };
+            }),
+          nextCursor: rows[rows.length - 1].seq.toString(),
+          hasMore: rows.length === PULL_LIMIT,
+          resyncRequired: false,
+        };
+      },
+      { isolationLevel: "repeatable read", accessMode: "read only" }
+    );
+  }
+
+  /**
+   * Private notes the user can't read, whose existence shouldn't show up either.
+   * IS NOT TRUE rather than NOT: a note without a recipient makes the condition null.
+   */
+  private static async hiddenNotes(tx: Tx, userId: string, changes: { entityType: string; entityId: string }[]) {
+    const ids = changes.filter((c) => c.entityType === "note").map((c) => c.entityId);
+    if (ids.length === 0) return new Set<string>();
+    const rows = await tx
+      .select({ id: notes.id })
+      .from(notes)
+      .where(and(inArray(notes.id, ids), sql`${noteReadableBy(userId)} IS NOT TRUE`));
+    return new Set(rows.map((r) => r.id));
+  }
+
+  /**
+   * Everything a client needs to start over with one household. Expenses are paged by id;
+   * the first page also carries all other entities and the cursor to continue pulling from.
+   */
+  static async snapshot(userId: string, householdId: string, afterExpenseId?: string) {
+    return db.transaction(
+      async (tx) => {
+        const rows = await tx
+          .select()
+          .from(expenses)
+          .where(
+            and(
+              eq(expenses.householdId, householdId),
+              isNull(expenses.deletedAt),
+              afterExpenseId ? gt(expenses.id, afterExpenseId) : undefined
+            )
+          )
+          .orderBy(asc(expenses.id))
+          .limit(SNAPSHOT_EXPENSES);
+        const page = {
+          householdId,
+          expenses: await withShares(tx, rows),
+          nextExpenseId: rows.length === SNAPSHOT_EXPENSES ? rows[rows.length - 1].id : null,
+        };
+        if (afterExpenseId) return page;
+
+        const { rows: position } = await tx.execute<{ cursor: string }>(sql`
+          SELECT greatest(
+            (SELECT coalesce(max(seq), 0) FROM change_log WHERE ${settled}),
+            (SELECT coalesce(max(pruned_through), 0) FROM sync_state)
+          )::text AS cursor`);
+        const load = (type: EntityType) => loaders[type](tx, userId, { householdId });
+        return {
+          ...page,
+          cursor: position[0].cursor,
+          household: (await load("household"))[0],
+          members: await load("membership"),
+          settlements: await load("settlement"),
+          notes: await load("note"),
+          shoppingItems: await load("shopping_item"),
+          chores: await load("chore"),
+          choreAssignments: await load("chore_assignment"),
+          polls: await load("poll"),
+          awayPeriods: await load("away_period"),
+          recurringExpenses: await load("recurring_template"),
+        };
+      },
+      { isolationLevel: "repeatable read", accessMode: "read only" }
+    );
   }
 }

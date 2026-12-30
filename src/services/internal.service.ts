@@ -1,112 +1,36 @@
-import {
-  db,
-  recurringTemplates,
-  expenses,
-  expenseShares,
-  changeLog,
-  syncOperations,
-} from "../db/index.js";
-import { eq, and, lte, sql } from "drizzle-orm";
-import { calculateShares, ParticipantShareInput, SplitMethod } from "../domain/index.js";
+import { lt, sql } from "drizzle-orm";
+import { db, sessions, syncOperations } from "../db/index.js";
+import { pruneRateLimits } from "../middleware/rate-limit.js";
+import { RecurringService } from "./recurring.service.js";
+
+const daysAgo = (days: number) => new Date(Date.now() - days * 86_400_000);
 
 export class InternalService {
   static async runDailySweep() {
-    const results = {
-      recurringProcessed: 0,
-      syncOperationsPruned: 0,
-      changeLogPruned: 0,
+    const recurring = await RecurringService.runDue();
+
+    const syncOps = await db.delete(syncOperations).where(lt(syncOperations.processedAt, daysAgo(30)));
+    const expiredSessions = await db.delete(sessions).where(lt(sessions.expiresAt, new Date()));
+    await pruneRateLimits();
+
+    // Remember how far the log was cut, so pull can tell clients that fell behind to resync.
+    const { rows } = await db.execute<{ pruned: number }>(sql`
+      WITH pruned AS (
+        DELETE FROM change_log WHERE created_at < ${daysAgo(90)} RETURNING seq
+      ), mark AS (
+        INSERT INTO sync_state (id, pruned_through)
+        SELECT 1, max(seq) FROM pruned HAVING count(*) > 0
+        ON CONFLICT (id) DO UPDATE
+          SET pruned_through = greatest(sync_state.pruned_through, excluded.pruned_through)
+      )
+      SELECT count(*)::int AS pruned FROM pruned`);
+
+    return {
+      recurringProcessed: recurring.created,
+      recurringFailed: recurring.failed,
+      syncOperationsPruned: syncOps.rowCount ?? 0,
+      sessionsPruned: expiredSessions.rowCount ?? 0,
+      changeLogPruned: rows[0].pruned,
     };
-
-    const now = new Date();
-
-    // 1. Recurring templates due today
-    const dueTemplates = await db
-      .select()
-      .from(recurringTemplates)
-      .where(
-        and(
-          eq(recurringTemplates.active, true),
-          lte(recurringTemplates.nextRunOn, now)
-        )
-      );
-
-    for (const t of dueTemplates) {
-      await db.transaction(async (tx) => {
-        const participants = (t.participantsJson as ParticipantShareInput[]) || [];
-        const shares = calculateShares(
-          t.amountMinor,
-          t.splitMethod as SplitMethod,
-          participants
-        );
-
-        const [exp] = await tx
-          .insert(expenses)
-          .values({
-            householdId: t.householdId,
-            payerId: t.payerId,
-            createdBy: t.payerId,
-            title: t.title,
-            amountMinor: t.amountMinor,
-            currency: t.currency,
-            category: t.category,
-            expenseDate: now,
-            splitMethod: t.splitMethod,
-            status: "active",
-            version: 1,
-          })
-          .returning();
-
-        await tx.insert(expenseShares).values(
-          shares.map((s) => ({
-            expenseId: exp.id,
-            userId: s.userId,
-            shareMinor: s.shareMinor,
-          }))
-        );
-
-        await tx.insert(changeLog).values({
-          householdId: t.householdId,
-          entityType: "expense",
-          entityId: exp.id,
-          op: "upsert",
-          version: exp.version,
-        });
-
-        // Advance next_run_on by 1 month (or based on rrule)
-        const nextMonth = new Date(t.nextRunOn);
-        nextMonth.setMonth(nextMonth.getMonth() + 1);
-
-        await tx
-          .update(recurringTemplates)
-          .set({ nextRunOn: nextMonth, updatedAt: now })
-          .where(eq(recurringTemplates.id, t.id));
-
-        results.recurringProcessed++;
-      });
-    }
-
-    // 2. Prune sync_operations older than 30 days (Section 15.2 Database limits)
-    const thirtyDaysAgo = new Date();
-    thirtyDaysAgo.setDate(thirtyDaysAgo.getDate() - 30);
-
-    const prunedSync = await db
-      .delete(syncOperations)
-      .where(sql`${syncOperations.processedAt} < ${thirtyDaysAgo}`)
-      .returning({ id: syncOperations.operationId });
-
-    results.syncOperationsPruned = prunedSync.length;
-
-    // 3. Prune change_log older than 90 days
-    const ninetyDaysAgo = new Date();
-    ninetyDaysAgo.setDate(ninetyDaysAgo.getDate() - 90);
-
-    const prunedChange = await db
-      .delete(changeLog)
-      .where(sql`${changeLog.createdAt} < ${ninetyDaysAgo}`)
-      .returning({ seq: changeLog.seq });
-
-    results.changeLogPruned = prunedChange.length;
-
-    return results;
   }
 }

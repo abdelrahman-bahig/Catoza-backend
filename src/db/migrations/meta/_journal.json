@@ -15,6 +15,13 @@
       "when": 1793322594386,
       "tag": "0001_brown_eternals",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1798641519681,
+      "tag": "0002_reliability",
+      "breakpoints": true
     }
   ]
 }

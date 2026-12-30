@@ -1,136 +1,116 @@
-import { db, settlements, changeLog, users } from "../db/index.js";
-import { eq, and, desc } from "drizzle-orm";
+import { and, desc, eq, or } from "drizzle-orm";
+import { alias } from "drizzle-orm/pg-core";
+import { db, inTx, settlements, Tx, users } from "../db/index.js";
 import { ApiError } from "../errors.js";
+import { assertMembers, recordChange, resolveCurrency } from "../lib/access.js";
+import { Page } from "../schemas.js";
+
+/** Moves a pending settlement to its final status. Repeating the same decision changes nothing. */
+async function decide(
+  settlementId: string,
+  actorId: string,
+  status: "confirmed" | "rejected",
+  outerTx?: Tx
+) {
+  return inTx(outerTx, async (tx) => {
+    // Being a party is enough: someone who moved out can still confirm a repayment.
+    const [existing] = await tx
+      .select()
+      .from(settlements)
+      .where(
+        and(
+          eq(settlements.id, settlementId),
+          or(eq(settlements.fromUser, actorId), eq(settlements.toUser, actorId))
+        )
+      )
+      .for("update");
+    if (!existing) throw ApiError.notFound("Settlement not found");
+
+    // Money Rule: Only the recipient can confirm the receipt of a settlement!
+    if (status === "confirmed" && existing.toUser !== actorId) {
+      throw ApiError.forbidden("Only the recipient of a payment can confirm its receipt", "NOT_RECIPIENT");
+    }
+    if (existing.status === status) return existing;
+    if (existing.status !== "pending") {
+      throw ApiError.conflict(`This settlement is already ${existing.status}`, "SETTLEMENT_FINAL");
+    }
+
+    const now = new Date();
+    const [updated] = await tx
+      .update(settlements)
+      .set({
+        status,
+        version: existing.version + 1,
+        updatedAt: now,
+        ...(status === "confirmed" && { confirmedBy: actorId, confirmedAt: now }),
+      })
+      .where(eq(settlements.id, settlementId))
+      .returning();
+    await recordChange(tx, "settlement", updated);
+    return updated;
+  });
+}
 
 export class SettlementService {
-  static async createSettlement(input: {
-    householdId: string;
-    fromUser: string;
-    toUser: string;
-    amountMinor: bigint | number | string;
-    currency?: string;
-    createdBy: string;
-  }) {
+  static async createSettlement(
+    input: {
+      id?: string;
+      householdId: string;
+      fromUser: string;
+      toUser: string;
+      amountMinor: bigint;
+      currency?: string | null;
+      createdBy: string;
+    },
+    outerTx?: Tx
+  ) {
     if (input.fromUser === input.toUser) {
       throw ApiError.badRequest("Cannot settle with yourself", "SELF_SETTLEMENT");
     }
 
-    const amount = BigInt(input.amountMinor);
-    if (amount <= 0n) {
-      throw ApiError.badRequest("Settlement amount must be positive", "INVALID_AMOUNT");
-    }
+    return inTx(outerTx, async (tx) => {
+      const currency = await resolveCurrency(tx, input.householdId, input.currency);
+      // Debts outlive memberships, so former members can still pay and be paid.
+      await assertMembers(tx, input.householdId, [input.fromUser, input.toUser], { includeLeft: true });
 
-    const [settlement] = await db
-      .insert(settlements)
-      .values({
-        householdId: input.householdId,
-        fromUser: input.fromUser,
-        toUser: input.toUser,
-        amountMinor: amount,
-        currency: input.currency || "EGP",
-        status: "pending",
-        createdBy: input.createdBy,
-        version: 1,
-      })
-      .returning();
-
-    await db.insert(changeLog).values({
-      householdId: input.householdId,
-      entityType: "settlement",
-      entityId: settlement.id,
-      op: "upsert",
-      version: settlement.version,
+      const [settlement] = await tx
+        .insert(settlements)
+        .values({ ...input, currency, status: "pending" })
+        .onConflictDoNothing()
+        .returning();
+      if (!settlement) {
+        const [existing] = await tx
+          .select()
+          .from(settlements)
+          .where(
+            and(
+              eq(settlements.id, input.id!),
+              eq(settlements.householdId, input.householdId),
+              eq(settlements.createdBy, input.createdBy)
+            )
+          );
+        if (!existing) throw ApiError.conflict("This id is already in use", "ID_TAKEN");
+        return existing;
+      }
+      await recordChange(tx, "settlement", settlement);
+      return settlement;
     });
-
-    return settlement;
   }
 
-  static async confirmSettlement(settlementId: string, actorId: string) {
-    const [existing] = await db
-      .select()
-      .from(settlements)
-      .where(eq(settlements.id, settlementId))
-      .limit(1);
-
-    if (!existing) {
-      throw ApiError.notFound("Settlement not found");
-    }
-
-    // Money Rule: Only the recipient can confirm the receipt of a settlement!
-    if (existing.toUser !== actorId) {
-      throw ApiError.forbidden(
-        "Only the recipient of a payment can confirm its receipt",
-        "NOT_RECIPIENT"
-      );
-    }
-
-    if (existing.status === "confirmed") {
-      return existing; // Idempotent
-    }
-
-    const [updated] = await db
-      .update(settlements)
-      .set({
-        status: "confirmed",
-        confirmedBy: actorId,
-        confirmedAt: new Date(),
-        version: existing.version + 1,
-        updatedAt: new Date(),
-      })
-      .where(eq(settlements.id, settlementId))
-      .returning();
-
-    await db.insert(changeLog).values({
-      householdId: existing.householdId,
-      entityType: "settlement",
-      entityId: settlementId,
-      op: "upsert",
-      version: updated.version,
-    });
-
-    return updated;
+  static confirmSettlement(settlementId: string, actorId: string, tx?: Tx) {
+    return decide(settlementId, actorId, "confirmed", tx);
   }
 
-  static async rejectSettlement(settlementId: string, actorId: string) {
-    const [existing] = await db
-      .select()
-      .from(settlements)
-      .where(eq(settlements.id, settlementId))
-      .limit(1);
-
-    if (!existing) {
-      throw ApiError.notFound("Settlement not found");
-    }
-
-    if (existing.toUser !== actorId && existing.fromUser !== actorId) {
-      throw ApiError.forbidden("You are not a party to this settlement", "NOT_PARTY");
-    }
-
-    const [updated] = await db
-      .update(settlements)
-      .set({
-        status: "rejected",
-        version: existing.version + 1,
-        updatedAt: new Date(),
-      })
-      .where(eq(settlements.id, settlementId))
-      .returning();
-
-    await db.insert(changeLog).values({
-      householdId: existing.householdId,
-      entityType: "settlement",
-      entityId: settlementId,
-      op: "upsert",
-      version: updated.version,
-    });
-
-    return updated;
+  static rejectSettlement(settlementId: string, actorId: string, tx?: Tx) {
+    return decide(settlementId, actorId, "rejected", tx);
   }
 
-  static async listSettlements(householdId: string) {
-    const rows = await db
+  static async listSettlements(householdId: string, page: Page) {
+    const recipient = alias(users, "recipient");
+    return db
       .select({
         id: settlements.id,
+        householdId: settlements.householdId,
         amountMinor: settlements.amountMinor,
         currency: settlements.currency,
         status: settlements.status,
@@ -140,12 +120,14 @@ export class SettlementService {
         fromUserId: settlements.fromUser,
         fromUserName: users.displayName,
         toUserId: settlements.toUser,
+        toUserName: recipient.displayName,
       })
       .from(settlements)
       .innerJoin(users, eq(settlements.fromUser, users.id))
+      .innerJoin(recipient, eq(settlements.toUser, recipient.id))
       .where(eq(settlements.householdId, householdId))
-      .orderBy(desc(settlements.createdAt));
-
-    return rows;
+      .orderBy(desc(settlements.createdAt), desc(settlements.id))
+      .limit(page.limit)
+      .offset(page.offset);
   }
 }

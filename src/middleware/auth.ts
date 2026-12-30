@@ -1,5 +1,7 @@
 import { Request, Response, NextFunction } from "express";
+import crypto from "crypto";
 import jwt from "jsonwebtoken";
+import { requireEnv } from "../config.js";
 import { ApiError } from "../errors.js";
 import { db, memberships } from "../db/index.js";
 import { and, eq } from "drizzle-orm";
@@ -19,14 +21,15 @@ export interface HouseholdMembershipInfo {
 declare global {
   namespace Express {
     interface Request {
+      id?: string;
       user?: AuthenticatedUser;
       membership?: HouseholdMembershipInfo;
     }
   }
 }
 
-const JWT_SECRET = process.env.JWT_SECRET || "default_jwt_secret_dev";
-const CRON_SECRET = process.env.CRON_SECRET || "default_cron_secret_dev";
+const JWT_SECRET = requireEnv("JWT_SECRET");
+const CRON_SECRET = requireEnv("CRON_SECRET");
 
 export function requireAuth(req: Request, _res: Response, next: NextFunction) {
   const authHeader = req.headers.authorization;
@@ -36,10 +39,10 @@ export function requireAuth(req: Request, _res: Response, next: NextFunction) {
 
   const token = authHeader.substring(7);
   try {
-    const payload = jwt.verify(token, JWT_SECRET) as AuthenticatedUser;
+    const payload = jwt.verify(token, JWT_SECRET, { algorithms: ["HS256"] }) as AuthenticatedUser;
     req.user = { id: payload.id, email: payload.email };
     next();
-  } catch (err) {
+  } catch {
     return next(ApiError.unauthorized("Invalid or expired token"));
   }
 }
@@ -50,12 +53,7 @@ export function requireHouseholdMember(paramName = "householdId") {
       return next(ApiError.unauthorized());
     }
 
-    const householdId =
-      req.params[paramName] || req.body[paramName] || (req.query[paramName] as string);
-
-    if (!householdId) {
-      return next(ApiError.badRequest("Household ID is required", "MISSING_HOUSEHOLD_ID"));
-    }
+    const householdId = req.params[paramName] as string;
 
     try {
       const [membership] = await db
@@ -106,7 +104,8 @@ export function requireCronSecret(req: Request, _res: Response, next: NextFuncti
     ? authHeader.substring(7)
     : secretHeader;
 
-  if (!token || token !== CRON_SECRET) {
+  const digest = (value: string) => crypto.createHash("sha256").update(value).digest();
+  if (typeof token !== "string" || !crypto.timingSafeEqual(digest(token), digest(CRON_SECRET))) {
     return next(ApiError.unauthorized("Unauthorized cron trigger"));
   }
 

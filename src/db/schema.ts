@@ -8,11 +8,15 @@ import {
   boolean,
   jsonb,
   bigserial,
-  real,
+  doublePrecision,
   primaryKey,
   uniqueIndex,
   index,
+  customType,
 } from "drizzle-orm/pg-core";
+import { sql } from "drizzle-orm";
+
+const xid8 = customType<{ data: string }>({ dataType: () => "xid8" });
 
 // 1. Users
 export const users = pgTable("users", {
@@ -38,7 +42,11 @@ export const sessions = pgTable("sessions", {
   expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
   revokedAt: timestamp("revoked_at", { withTimezone: true }),
   createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
-});
+}, (table) => [
+  index("sessions_token_hash_idx").on(table.refreshTokenHash),
+  index("sessions_user_idx").on(table.userId),
+  index("sessions_expires_idx").on(table.expiresAt),
+]);
 
 // 3. Devices (FCM push registration)
 export const devices = pgTable("devices", {
@@ -49,7 +57,10 @@ export const devices = pgTable("devices", {
   fcmToken: text("fcm_token").notNull(),
   platform: text("platform").notNull().default("android"),
   lastSeenAt: timestamp("last_seen_at", { withTimezone: true }).defaultNow().notNull(),
-});
+}, (table) => [
+  index("devices_user_idx").on(table.userId),
+  index("devices_token_idx").on(table.fcmToken),
+]);
 
 // 4. Households
 export const households = pgTable("households", {
@@ -65,7 +76,9 @@ export const households = pgTable("households", {
   version: integer("version").notNull().default(1),
   createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
-});
+}, (table) => [
+  index("households_invite_code_idx").on(table.inviteCodeHash),
+]);
 
 // 5. Memberships
 export const memberships = pgTable(
@@ -102,7 +115,9 @@ export const awayPeriods = pgTable("away_periods", {
   startsOn: timestamp("starts_on", { withTimezone: true }).notNull(),
   endsOn: timestamp("ends_on", { withTimezone: true }).notNull(),
   createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
-});
+}, (table) => [
+  index("away_periods_household_idx").on(table.householdId, table.startsOn),
+]);
 
 // 7. Expenses
 export const expenses = pgTable(
@@ -134,6 +149,7 @@ export const expenses = pgTable(
   },
   (table) => [
     index("expenses_household_date_idx").on(table.householdId, table.expenseDate),
+    index("expenses_receipt_idx").on(table.receiptUrl).where(sql`receipt_url IS NOT NULL`),
   ]
 );
 
@@ -148,7 +164,7 @@ export const expenseShares = pgTable(
       .notNull()
       .references(() => users.id, { onDelete: "cascade" }),
     shareMinor: bigint("share_minor", { mode: "bigint" }).notNull(),
-    splitValue: real("split_value"), // optional weight or percentage for reference
+    splitValue: doublePrecision("split_value"), // weight or percentage, so amount edits can re-split
   },
   (table) => [
     primaryKey({ columns: [table.expenseId, table.userId] }),
@@ -167,7 +183,9 @@ export const expenseEvents = pgTable("expense_events", {
     .references(() => users.id),
   diffJson: jsonb("diff_json"),
   createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
-});
+}, (table) => [
+  index("expense_events_expense_idx").on(table.expenseId, table.createdAt),
+]);
 
 // 10. Expense Comments
 export const expenseComments = pgTable("expense_comments", {
@@ -182,7 +200,9 @@ export const expenseComments = pgTable("expense_comments", {
   createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
   deletedAt: timestamp("deleted_at", { withTimezone: true }),
-});
+}, (table) => [
+  index("expense_comments_expense_idx").on(table.expenseId, table.createdAt),
+]);
 
 // 11. Settlements
 export const settlements = pgTable("settlements", {
@@ -207,7 +227,9 @@ export const settlements = pgTable("settlements", {
   version: integer("version").notNull().default(1),
   createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
-});
+}, (table) => [
+  index("settlements_household_idx").on(table.householdId, table.createdAt),
+]);
 
 // 12. Recurring Templates
 export const recurringTemplates = pgTable("recurring_templates", {
@@ -230,7 +252,11 @@ export const recurringTemplates = pgTable("recurring_templates", {
   version: integer("version").notNull().default(1),
   createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
-});
+  deletedAt: timestamp("deleted_at", { withTimezone: true }),
+}, (table) => [
+  index("recurring_household_idx").on(table.householdId),
+  index("recurring_due_idx").on(table.nextRunOn).where(sql`active AND deleted_at IS NULL`),
+]);
 
 // 13. Notes
 export const notes = pgTable("notes", {
@@ -250,7 +276,9 @@ export const notes = pgTable("notes", {
   createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
   deletedAt: timestamp("deleted_at", { withTimezone: true }),
-});
+}, (table) => [
+  index("notes_household_idx").on(table.householdId, table.createdAt),
+]);
 
 // 14. Note Reads
 export const noteReads = pgTable(
@@ -283,7 +311,9 @@ export const chores = pgTable("chores", {
   version: integer("version").notNull().default(1),
   createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
-});
+}, (table) => [
+  index("chores_household_idx").on(table.householdId),
+]);
 
 // 16. Chore Assignments
 export const choreAssignments = pgTable("chore_assignments", {
@@ -300,7 +330,9 @@ export const choreAssignments = pgTable("chore_assignments", {
   version: integer("version").notNull().default(1),
   createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
-});
+}, (table) => [
+  index("chore_assignments_chore_idx").on(table.choreId, table.dueOn),
+]);
 
 // 17. Shopping Items
 export const shoppingItems = pgTable("shopping_items", {
@@ -319,7 +351,9 @@ export const shoppingItems = pgTable("shopping_items", {
   createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
   deletedAt: timestamp("deleted_at", { withTimezone: true }),
-});
+}, (table) => [
+  index("shopping_items_household_idx").on(table.householdId, table.createdAt),
+]);
 
 // 18. Polls
 export const polls = pgTable("polls", {
@@ -335,7 +369,9 @@ export const polls = pgTable("polls", {
   version: integer("version").notNull().default(1),
   createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
-});
+}, (table) => [
+  index("polls_household_idx").on(table.householdId, table.createdAt),
+]);
 
 // 19. Poll Options
 export const pollOptions = pgTable("poll_options", {
@@ -345,7 +381,9 @@ export const pollOptions = pgTable("poll_options", {
     .references(() => polls.id, { onDelete: "cascade" }),
   optionText: text("option_text").notNull(),
   createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
-});
+}, (table) => [
+  index("poll_options_poll_idx").on(table.pollId),
+]);
 
 // 20. Poll Votes
 export const pollVotes = pgTable(
@@ -378,6 +416,7 @@ export const syncOperations = pgTable(
   },
   (table) => [
     primaryKey({ columns: [table.userId, table.operationId] }),
+    index("sync_operations_processed_idx").on(table.processedAt),
   ]
 );
 
@@ -391,9 +430,29 @@ export const changeLog = pgTable(
     entityId: uuid("entity_id").notNull(),
     op: text("op").notNull(), // 'upsert' | 'delete'
     version: integer("version").notNull(),
+    // Writing transaction. Pull uses it to hold back rows an earlier, still-open transaction may precede.
+    txid: xid8("txid").default(sql`pg_current_xact_id()`),
     createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
   },
   (table) => [
     index("change_log_household_seq_idx").on(table.householdId, table.seq),
+    index("change_log_created_idx").on(table.createdAt),
   ]
+);
+
+// 23. Sync State (single row): highest change_log seq removed by pruning
+export const syncState = pgTable("sync_state", {
+  id: integer("id").primaryKey().default(1),
+  prunedThrough: bigint("pruned_through", { mode: "bigint" }).notNull(),
+});
+
+// 24. Rate Limits (fixed windows shared by all serverless instances)
+export const rateLimits = pgTable(
+  "rate_limits",
+  {
+    key: text("key").primaryKey(),
+    count: integer("count").notNull(),
+    resetAt: timestamp("reset_at", { withTimezone: true }).notNull(),
+  },
+  (table) => [index("rate_limits_reset_idx").on(table.resetAt)]
 );
