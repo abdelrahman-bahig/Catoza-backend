@@ -31,7 +31,9 @@ describeApi("invite links", () => {
     expect(english.status).toBe(200);
     expect(english.body).toContain("intent://join/ABCD1234#Intent;scheme=catoza;package=com.abdobahig.catoza;");
     expect(english.body).not.toContain("isn't on this phone");
-    expect((await page("join/ABCD1234?missing=1")).body).toContain("isn't on this phone");
+    const missing = await page("join/ABCD1234?missing=1");
+    expect(missing.body).toContain("isn't on this phone");
+    expect(missing.body).toContain('href="/#install"');
     expect((await page("join/ABCD1234", { "accept-language": "ar-EG,ar;q=0.9,en;q=0.8" })).body).toContain('dir="rtl"');
   });
 
