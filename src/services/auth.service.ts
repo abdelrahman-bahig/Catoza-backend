@@ -5,7 +5,7 @@ import { db, devices, googleAccounts, sessions, users } from "../db/index.js";
 import { eq, and, gt, isNull } from "drizzle-orm";
 import { durationEnv, requireEnv } from "../config.js";
 import { ApiError } from "../errors.js";
-import { verifyGoogleToken } from "../lib/google.js";
+import { isGooglePhoto, verifyGoogleToken } from "../lib/google.js";
 
 const JWT_SECRET = requireEnv("JWT_SECRET");
 const JWT_REFRESH_SECRET = requireEnv("JWT_REFRESH_SECRET");
@@ -70,7 +70,7 @@ export class AuthService {
   static async google(data: { idToken: string; deviceName?: string }) {
     const google = await verifyGoogleToken(data.idToken);
 
-    const { created, user } = await db.transaction(async (tx) => {
+    const { created, user: found } = await db.transaction(async (tx) => {
       const linked = () =>
         tx
           .select(profileColumns)
@@ -119,6 +119,18 @@ export class AuthService {
       await tx.delete(devices).where(eq(devices.userId, existing.id));
       return { created: false, user: existing };
     });
+
+    // Keeps up with the Google photo, but never replaces one the person chose in the app.
+    let user = found;
+    const current = found.avatarUrl;
+    if (google.picture && google.picture !== current && (!current || isGooglePhoto(current))) {
+      const [updated] = await db
+        .update(users)
+        .set({ avatarUrl: google.picture, updatedAt: new Date() })
+        .where(and(eq(users.id, found.id), current ? eq(users.avatarUrl, current) : isNull(users.avatarUrl)))
+        .returning(profileColumns);
+      if (updated) user = updated;
+    }
 
     return { created, user, tokens: await this.generateTokens(user.id, user.email, data.deviceName) };
   }
