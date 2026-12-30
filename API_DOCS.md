@@ -408,6 +408,14 @@ Says which household an invite code belongs to, without joining. Takes the same 
 
 ---
 
+### `GET /`
+The public landing page, in English or Arabic. It follows the browser's language, and `?lang=en` or `?lang=ar` overrides that.
+
+### `GET /download`
+Redirects to the newest Android APK. To publish a new one, build the release in the Android project, then run `npm run release:apk -- <android project>/app/build/outputs/apk/release` here. It copies the APK to `public/app` and updates `src/release.ts`; commit both and deploy.
+
+---
+
 ### `GET /join/:code`
 The public web page behind an invite link, in English or Arabic. The Android app opens these links itself, which `GET /.well-known/assetlinks.json` allows. It never says whether a code works. When the app's signing key changes, add its SHA-256 in `src/routes/invite.routes.ts`.
 

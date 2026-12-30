@@ -1,4 +1,5 @@
-import { Request, Router } from "express";
+import { Router } from "express";
+import { Language, languageOf } from "../lib/language.js";
 
 /** Public pages behind invite links. The Android app opens these links itself once Android has checked `assetlinks.json`. */
 export const inviteRouter = Router();
@@ -25,7 +26,8 @@ const texts = {
     note: "Shared expenses, shopping and chores with your flatmates.",
     open: "Open in Catoza",
     code: "Or enter this code in the app:",
-    missing: "Catoza isn't on this phone yet. Ask whoever invited you for the app, then open this link again.",
+    missing: "Catoza isn't on this phone yet. Install it, then come back and open this link again.",
+    download: "Get the app",
     wrong: "This invite link isn't right",
     wrongNote: "Ask your flatmate to send it again.",
   },
@@ -34,13 +36,14 @@ const texts = {
     note: "مصاريف الشقة والمشتريات والمهام، كلها في مكان واحد.",
     open: "افتح في كاتوزا",
     code: "أو اكتب الكود ده في التطبيق:",
-    missing: "كاتوزا مش على الموبايل ده لسه. اطلب التطبيق من اللي بعتلك الدعوة، وبعدين افتح اللينك تاني.",
+    missing: "كاتوزا مش على الموبايل ده لسه. نزّله، وبعدين ارجع افتح اللينك ده تاني.",
+    download: "نزّل التطبيق",
     wrong: "لينك الدعوة ده مش صح",
     wrongNote: "اطلب من زميلك في الشقة يبعته تاني.",
   },
 };
 
-const page = (language: "en" | "ar", title: string, note: string, body: string) => `<!DOCTYPE html>
+const page = (language: Language, title: string, note: string, body: string) => `<!DOCTYPE html>
 <html lang="${language}" dir="${language === "ar" ? "rtl" : "ltr"}">
 <head>
 <meta charset="utf-8">
@@ -67,8 +70,6 @@ strong { display: block; margin-top: 4px; font: 600 1.7rem ui-monospace, monospa
 </html>
 `;
 
-const languageOf = (req: Request) => (req.acceptsLanguages("en", "ar") === "ar" ? "ar" : "en");
-
 /** Says nothing about whether the code works, because anyone can open this page. */
 inviteRouter.get("/join/:code", (req, res) => {
   const language = languageOf(req);
@@ -83,7 +84,7 @@ inviteRouter.get("/join/:code", (req, res) => {
   // Works even where Android hasn't linked this domain to the app, and comes back here if the app isn't installed.
   const back = encodeURIComponent(`https://${req.get("host")}/join/${code}?missing=1`);
   const open = `intent://join/${code}#Intent;scheme=catoza;package=${PACKAGE};S.browser_fallback_url=${back};end`;
-  const missing = req.query.missing === undefined ? "" : `<p role="status">${t.missing}</p>`;
+  const missing = req.query.missing === undefined ? "" : `<p role="status">${t.missing}</p><a href="/#install">${t.download}</a>`;
   res.send(
     page(language, t.title, t.note, `${missing}<a href="${open}">${t.open}</a><p>${t.code}<strong dir="ltr">${code}</strong></p>`)
   );
