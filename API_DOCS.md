@@ -106,21 +106,41 @@ All error responses return an appropriate HTTP status code with JSON body:
 ## 4. System & Health
 
 ### `GET /health` or `GET /api/v1/health`
-Checks database connectivity and server readiness. Returns `503` when the database is unreachable.
+Checks every service the API depends on.
 
 - **Auth Required:** None
 - **Response `200 OK`:**
 ```json
 {
   "status": "healthy",
-  "database": {
-    "status": "ok",
-    "latencyMs": 8
+  "database": { "status": "ok", "latencyMs": 8 },
+  "services": {
+    "database": { "status": "ok", "latencyMs": 8 },
+    "schema": { "status": "ok", "latencyMs": 11 },
+    "storage": { "status": "ok", "latencyMs": 95 },
+    "push": { "status": "not_configured", "latencyMs": 0 }
   },
   "version": "1.0.0",
   "minSupportedAppVersion": "1.0.0",
   "timestamp": "2026-10-29T21:15:00.000Z"
 }
+```
+
+| Service | What is checked |
+|---|---|
+| `database` | Postgres answers a query. |
+| `schema` | The latest migrations have been applied. |
+| `storage` | R2 accepts the credentials and the bucket can be read. |
+| `push` | Google accepts the Firebase service account. |
+
+- Each service is `"ok"`, `"error"` or `"not_configured"`. The reason for an error is only in the server log.
+- `status` is `"degraded"` if any service has an error. The HTTP status is `503` only when `database` or `schema` fails, because the rest of the API still works without the others.
+- `storage` and `push` results are reused for up to 60 seconds.
+
+### `GET /health/:service` or `GET /api/v1/health/:service`
+Checks one service, for example `/health/storage`. Returns `503` when that service has an error, so an uptime monitor can watch each one.
+```json
+{ "service": "storage", "status": "ok", "latencyMs": 95 }
 ```
 
 ---

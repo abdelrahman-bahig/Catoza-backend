@@ -59,7 +59,8 @@ The schema defines 24 tables in `src/db/schema.ts`:
 
 | Area | Method | Endpoint | Description |
 |---|---|---|---|
-| **Health** | `GET` | `/health` | Uptime check, DB ping, minimum app version |
+| **Health** | `GET` | `/health` | Status of every service, minimum app version |
+| | `GET` | `/health/:service` | One service: `database`, `schema`, `storage` or `push` |
 | **Auth** | `POST` | `/auth/register` | Register new user with password hash |
 | | `POST` | `/auth/login` | Login, issue JWT access + rotating refresh token |
 | | `POST` | `/auth/refresh` | Rotate refresh token, issue new tokens |

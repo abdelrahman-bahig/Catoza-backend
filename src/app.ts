@@ -59,10 +59,8 @@ v1Router.use("/devices", deviceRouter);
 
 app.use("/api/v1", v1Router);
 
-// Root health convenience
-app.get("/health", (_req, res) => {
-  res.redirect("/api/v1/health");
-});
+// Same checks without the API prefix
+app.use("/health", healthRouter);
 
 // Camera Capture PWA interface for snapping receipts & profile photos
 app.get("/camera", (_req, res) => {
