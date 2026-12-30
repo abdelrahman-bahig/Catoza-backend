@@ -72,6 +72,27 @@ export class HouseholdService {
     });
   }
 
+  /** What a code would let someone join, so the app can ask first. */
+  static async previewInvite(userId: string, inviteCode: string) {
+    const [household] = await db
+      .select({ id: households.id, name: households.name, expiresAt: households.inviteCodeExpiresAt })
+      .from(households)
+      .where(eq(households.inviteCodeHash, hashInviteCode(inviteCode)))
+      .limit(1);
+    if (!household) throw ApiError.badRequest("Invalid invite code", "INVALID_INVITE_CODE");
+
+    const [member] = await db
+      .select({ id: memberships.id })
+      .from(memberships)
+      .where(
+        and(eq(memberships.householdId, household.id), eq(memberships.userId, userId), ne(memberships.status, "left"))
+      );
+    if (!member && household.expiresAt && household.expiresAt < new Date()) {
+      throw ApiError.badRequest("Invite code has expired", "INVITE_CODE_EXPIRED");
+    }
+    return { householdId: household.id, name: household.name, alreadyMember: Boolean(member) };
+  }
+
   static async joinByInviteCode(userId: string, inviteCode: string) {
     return db.transaction(async (tx) => {
       const [household] = await tx

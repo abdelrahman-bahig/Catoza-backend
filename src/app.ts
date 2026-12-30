@@ -12,6 +12,7 @@ import { syncRouter } from "./routes/sync.routes.js";
 import { deviceRouter } from "./routes/device.routes.js";
 import { uploadRouter } from "./routes/upload.routes.js";
 import { healthRouter } from "./routes/health.routes.js";
+import { inviteRouter } from "./routes/invite.routes.js";
 import { internalRouter } from "./routes/internal.routes.js";
 import { corsOrigins, onVercel } from "./config.js";
 import { responseReplacer } from "./lib/receipt-links.js";
@@ -61,6 +62,8 @@ app.use("/api/v1", v1Router);
 
 // Same checks without the API prefix
 app.use("/health", healthRouter);
+
+app.use(inviteRouter);
 
 // Camera Capture PWA interface for snapping receipts & profile photos
 app.get("/camera", (_req, res) => {

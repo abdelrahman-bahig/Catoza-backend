@@ -12,7 +12,7 @@ export const householdRouter = Router();
 uuidParams(householdRouter, "id");
 
 const joinSchema = z.object({ inviteCode: z.string().min(4).max(32) });
-const joinLimit = rateLimit({ name: "join", max: 20, windowSeconds: 3600, key: (r) => r.user!.id });
+const joinLimit = rateLimit({ name: "join", max: 30, windowSeconds: 3600, key: (r) => r.user!.id });
 
 householdRouter.get(
   "/my",
@@ -36,6 +36,13 @@ householdRouter.post(
     Notifications.memberJoined(joined.household, req.user!.id);
     res.json(joined);
   })
+);
+
+householdRouter.post(
+  "/join/preview",
+  joinLimit, // shared with joining, so it can't be used to guess codes faster
+  validate({ body: joinSchema }),
+  handle(async (req, res) => res.json(await HouseholdService.previewInvite(req.user!.id, req.body.inviteCode)))
 );
 
 householdRouter.get(

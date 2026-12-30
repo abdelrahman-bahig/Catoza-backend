@@ -400,6 +400,19 @@ Joins an existing household using an invite code.
 
 ---
 
+### `POST /api/v1/households/join/preview`
+Says which household an invite code belongs to, without joining. Takes the same body as `/join`, fails with the same codes, and shares its limit.
+
+- **Auth Required:** Bearer Token
+- **Response `200 OK`:** `{ "householdId": "…", "name": "Flat 402 Degla", "alreadyMember": false }`
+
+---
+
+### `GET /join/:code`
+The public web page behind an invite link, in English or Arabic. The Android app opens these links itself, which `GET /.well-known/assetlinks.json` allows. It never says whether a code works. When the app's signing key changes, add its SHA-256 in `src/routes/invite.routes.ts`.
+
+---
+
 ### `GET /api/v1/households/:id/members`
 Lists all members in the household.
 
