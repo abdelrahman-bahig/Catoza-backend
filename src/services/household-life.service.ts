@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, isNull, lt, ne, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import {
   awayPeriods,
@@ -6,6 +6,7 @@ import {
   chores,
   db,
   Executor,
+  households,
   inTx,
   memberships,
   noteReads,
@@ -17,12 +18,15 @@ import {
   Tx,
   users,
 } from "../db/index.js";
-import { CHORE_SCHEDULES, nextOccurrence } from "../domain/index.js";
+import { CHORE_SCHEDULES, localDay, nextOccurrence, safeTimeZone } from "../domain/index.js";
 import { ApiError } from "../errors.js";
 import { assertMembers, assertVersion, recordChange, roleIn, visibleTo } from "../lib/access.js";
+import { runOnce } from "../lib/idempotency.js";
+import { errorFields, log } from "../lib/log.js";
 import * as schemas from "../schemas.js";
 import { Page } from "../schemas.js";
 import { ExpenseService } from "./expense.service.js";
+import { Notifications } from "./notification.service.js";
 
 type InHousehold<T> = T & { householdId: string };
 
@@ -232,7 +236,7 @@ export class HouseholdLifeService {
         .returning();
       await recordChange(tx, "chore", chore);
       await recordChange(tx, "chore_assignment", { ...assignment, householdId: chore.householdId });
-      return chore;
+      return { chore, turn: { ...assignment, householdId: chore.householdId, choreTitle: chore.title } };
     });
   }
 
@@ -341,7 +345,48 @@ export class HouseholdLifeService {
 
     const [next] = await tx.insert(choreAssignments).values({ choreId: chore.id, assigneeId, dueOn }).returning();
     await recordChange(tx, "chore_assignment", { ...next, householdId: chore.householdId });
-    return { ...next, choreTitle: chore.title };
+    return { ...next, householdId: chore.householdId, choreTitle: chore.title };
+  }
+
+  /** Tells people about the chores due today in their household's time zone. Running it again sends nothing. */
+  static async remindDueChores(now = new Date()) {
+    const DAY_MS = 86_400_000;
+    const open = await db
+      .select({
+        id: choreAssignments.id,
+        assigneeId: choreAssignments.assigneeId,
+        dueOn: choreAssignments.dueOn,
+        choreTitle: chores.title,
+        householdId: chores.householdId,
+        timezone: households.timezone,
+      })
+      .from(choreAssignments)
+      .innerJoin(chores, and(eq(choreAssignments.choreId, chores.id), eq(chores.isActive, true)))
+      .innerJoin(households, eq(chores.householdId, households.id))
+      .innerJoin(memberships, visibleTo(choreAssignments.assigneeId, chores.householdId))
+      .where(
+        and(
+          eq(choreAssignments.status, "pending"),
+          gt(choreAssignments.dueOn, new Date(now.getTime() - DAY_MS)),
+          lt(choreAssignments.dueOn, new Date(now.getTime() + DAY_MS))
+        )
+      );
+
+    let sent = 0;
+    for (const { timezone, ...turn } of open) {
+      const zone = safeTimeZone(timezone);
+      if (localDay(turn.dueOn, zone).getTime() !== localDay(now, zone).getTime()) continue;
+      try {
+        // The assignment's own id is the key, so overlapping or repeated sweeps remind once.
+        const { replayed } = await runOnce(turn.assigneeId, turn.id, "chore-due", async () => ({}));
+        if (replayed) continue;
+        Notifications.choreDue(turn);
+        sent++;
+      } catch (err) {
+        log("error", "chore reminder failed", { assignmentId: turn.id, ...errorFields(err) });
+      }
+    }
+    return sent;
   }
 
   // === SHOPPING ITEMS ===

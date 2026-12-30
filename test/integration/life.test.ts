@@ -1,6 +1,6 @@
 import { expect, it } from "vitest";
 import { RecurringService } from "../../src/services/recurring.service.js";
-import { api, describeApi, expenseInput, Household, newHousehold, query } from "./helpers.js";
+import { api, capturePushes, describeApi, expenseInput, Household, newHousehold, query } from "./helpers.js";
 
 describeApi("household life", () => {
   it("advances a chore once, on its own schedule, skipping people who left", async () => {
@@ -108,5 +108,23 @@ describeApi("recurring expenses", () => {
     expect(Date.now() - new Date(resumed.body.nextRunOn).getTime()).toBeLessThan(2 * 86_400_000);
     expect((await api("DELETE", `/recurring/${body.id}`, h.alice.token)).status).toBe(200);
     expect((await api("GET", `/households/${h.id}/recurring`, h.alice.token)).body).toEqual([]);
+  });
+
+  it("tells everyone once about a bill, however many runs were missed", async () => {
+    const h = await newHousehold();
+    const pushes = await capturePushes({ alice: h.alice, bob: h.bob });
+    try {
+      await create(h, { title: "Rent", amountMinor: "500000", startsOn: "2099-05-01" });
+      const run = (day: string) => pushes.during(() => RecurringService.runDue(new Date(`${day}T04:00:00Z`)));
+      expect(await run("2099-05-01")).toEqual([
+        "alice: Recurring bill added | Rent, 5,000 EGP",
+        "bob: Recurring bill added | Rent, 5,000 EGP",
+      ]);
+      expect(pushes.data()[0]).toMatchObject({ type: "expense", householdId: h.id });
+      expect(await run("2099-05-01")).toEqual([]);
+      expect((await run("2099-07-01"))[0]).toBe("alice: Recurring bill added | Rent, 2 × 5,000 EGP");
+    } finally {
+      pushes.stop();
+    }
   });
 });

@@ -63,14 +63,22 @@ expenseRouter.get(
 expenseRouter.patch(
   "/expenses/:id",
   validate({ body: schemas.updateExpense }),
-  handle(async (req, res) =>
-    res.json(await ExpenseService.updateExpense(req.params.id as string, req.user!.id, req.body))
-  )
+  handle(async (req, res) => {
+    const actorId = req.user!.id;
+    const { expense, previousIds } = await ExpenseService.updateExpense(req.params.id as string, actorId, req.body);
+    if (previousIds) Notifications.expenseChanged(expense, actorId, previousIds);
+    res.json(expense);
+  })
 );
 
 expenseRouter.post(
   "/expenses/:id/cancel",
-  handle(async (req, res) => res.json(await ExpenseService.cancelExpense(req.params.id as string, req.user!.id)))
+  handle(async (req, res) => {
+    const actorId = req.user!.id;
+    const { expense, changed } = await ExpenseService.cancelExpense(req.params.id as string, actorId);
+    if (changed) Notifications.expenseCancelled(expense, actorId);
+    res.json(expense);
+  })
 );
 
 expenseRouter.post(
@@ -78,8 +86,12 @@ expenseRouter.post(
   validate({ body: reasonSchema }),
   handle(async (req, res) => {
     const actorId = req.user!.id;
-    const expense = await ExpenseService.disputeExpense(req.params.id as string, actorId, req.body.reason);
-    Notifications.expenseDisputed(expense, actorId);
+    const { expense, changed } = await ExpenseService.disputeExpense(
+      req.params.id as string,
+      actorId,
+      req.body.reason
+    );
+    if (changed) Notifications.expenseDisputed(expense, actorId);
     res.json(expense);
   })
 );
@@ -87,17 +99,25 @@ expenseRouter.post(
 expenseRouter.post(
   "/expenses/:id/resolve",
   validate({ body: reasonSchema }),
-  handle(async (req, res) =>
-    res.json(await ExpenseService.resolveDispute(req.params.id as string, req.user!.id, req.body.reason))
-  )
+  handle(async (req, res) => {
+    const actorId = req.user!.id;
+    const { expense, disputedBy } = await ExpenseService.resolveDispute(
+      req.params.id as string,
+      actorId,
+      req.body.reason
+    );
+    Notifications.disputeResolved(expense, actorId, disputedBy);
+    res.json(expense);
+  })
 );
 
 expenseRouter.post(
   "/expenses/:id/comments",
   validate({ body: commentSchema }),
-  handle(async (req, res) =>
-    res
-      .status(201)
-      .json(await ExpenseService.addComment(req.params.id as string, req.user!.id, req.body.body))
-  )
+  handle(async (req, res) => {
+    const authorId = req.user!.id;
+    const { comment, expense } = await ExpenseService.addComment(req.params.id as string, authorId, req.body.body);
+    Notifications.commentAdded(expense, authorId);
+    res.status(201).json(comment);
+  })
 );

@@ -147,3 +147,6 @@ export const CHORE_SCHEDULES: Record<string, Schedule> = {
   biweekly: { freq: "WEEKLY", interval: 2, byDay: [] },
   monthly: { freq: "MONTHLY", interval: 1, byDay: [] },
 };
+
+/** Falls back to UTC for a stored zone this server doesn't know. */
+export const safeTimeZone = (value: string | undefined) => (value && isTimeZone(value) ? value : "UTC");

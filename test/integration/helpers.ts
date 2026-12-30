@@ -1,6 +1,6 @@
 import crypto from "crypto";
 import { AddressInfo } from "net";
-import { afterAll, beforeAll, describe } from "vitest";
+import { afterAll, beforeAll, describe, vi } from "vitest";
 import { app } from "../../src/app.js";
 import { pool } from "../../src/db/index.js";
 
@@ -104,3 +104,50 @@ export async function netBalances(h: Household): Promise<Record<string, string>>
 }
 
 export const PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+
+/**
+ * Stands in for Firebase until `stop` is called. `during` runs something and returns the
+ * notifications it caused as "name: title | body", sorted, with their data in `data`.
+ */
+export async function capturePushes(people: Record<string, User>) {
+  const names = new Map<string, string>();
+  for (const [name, user] of Object.entries(people)) {
+    const fcmToken = `phone-${crypto.randomUUID()}`;
+    names.set(fcmToken, name);
+    await api("POST", "/devices", user.token, { fcmToken });
+  }
+  const { privateKey } = crypto.generateKeyPairSync("rsa", { modulusLength: 2048 });
+  process.env.FCM_SERVICE_ACCOUNT_JSON = JSON.stringify({
+    project_id: "p", client_email: "svc@p", private_key: privateKey.export({ type: "pkcs8", format: "pem" }),
+  });
+
+  let seen: { text: string; data: Record<string, string> }[] = [];
+  const real = fetch;
+  vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
+    if (url.startsWith("https://oauth2.")) return Response.json({ access_token: "t", expires_in: 3600 });
+    if (!url.startsWith("https://fcm.")) return real(url, init);
+    const { token, notification, data } = JSON.parse(init.body as string).message;
+    if (names.has(token)) seen.push({ text: `${names.get(token)}: ${notification.title} | ${notification.body}`, data });
+    return new Response("{}");
+  });
+
+  // What Vercel provides in production: work to finish after the response.
+  const context = Symbol.for("@vercel/request-context");
+  const background: Promise<unknown>[] = [];
+  Object.assign(globalThis, { [context]: { get: () => ({ waitUntil: (p: Promise<unknown>) => background.push(p) }) } });
+
+  return {
+    async during(act: () => Promise<unknown>) {
+      seen = [];
+      await act();
+      while (background.length) await Promise.all(background.splice(0));
+      return seen.map((s) => s.text).sort();
+    },
+    data: () => seen.map((s) => s.data),
+    stop() {
+      vi.unstubAllGlobals();
+      process.env.FCM_SERVICE_ACCOUNT_JSON = "";
+      delete (globalThis as Record<symbol, unknown>)[context];
+    },
+  };
+}

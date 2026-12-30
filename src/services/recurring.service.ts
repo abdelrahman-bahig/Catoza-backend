@@ -6,11 +6,11 @@ import {
   calculateShares,
   firstOccurrence,
   formatSchedule,
-  isTimeZone,
   localDay,
   nextOccurrence,
   ParticipantShareInput,
   parseSchedule,
+  safeTimeZone,
   SplitMethod,
 } from "../domain/index.js";
 import { ApiError } from "../errors.js";
@@ -19,6 +19,7 @@ import { toJson } from "../lib/json.js";
 import { errorFields, log } from "../lib/log.js";
 import * as schemas from "../schemas.js";
 import { ExpenseService } from "./expense.service.js";
+import { Notifications } from "./notification.service.js";
 
 type Template = typeof recurringTemplates.$inferSelect;
 
@@ -32,8 +33,7 @@ async function householdDay(tx: Tx, householdId: string, instant: Date) {
     .select({ timezone: households.timezone })
     .from(households)
     .where(eq(households.id, householdId));
-  const zone = household && isTimeZone(household.timezone) ? household.timezone : "UTC";
-  return localDay(instant, zone);
+  return localDay(instant, safeTimeZone(household?.timezone));
 }
 
 /** Works out the first run. A plain date is used as is; an instant is read in the household's zone. */
@@ -171,7 +171,9 @@ export class RecurringService {
     let failed = 0;
     for (const { id } of due) {
       try {
-        created += await db.transaction((tx) => this.runTemplate(tx, id, now));
+        const added = await db.transaction((tx) => this.runTemplate(tx, id, now));
+        Notifications.recurringAdded(added);
+        created += added.length;
       } catch (err) {
         failed++;
         log("error", "recurring expense failed", { templateId: id, ...errorFields(err) });
@@ -180,7 +182,8 @@ export class RecurringService {
     return { created, failed };
   }
 
-  private static async runTemplate(tx: Tx, id: string, now: Date): Promise<number> {
+  private static async runTemplate(tx: Tx, id: string, now: Date) {
+    const added: Awaited<ReturnType<typeof ExpenseService.createExpense>>[] = [];
     // Re-read under a lock: if two sweeps overlap, the second skips or finds nothing due.
     const [template] = await tx
       .select()
@@ -193,9 +196,9 @@ export class RecurringService {
         )
       )
       .for("update", { skipLocked: true });
-    if (!template) return 0;
+    if (!template) return added;
     const today = await householdDay(tx, template.householdId, now);
-    if (template.nextRunOn > today) return 0;
+    if (template.nextRunOn > today) return added;
 
     const present = new Set(
       (
@@ -215,14 +218,13 @@ export class RecurringService {
     if (!present.has(template.payerId) || participants.length === 0 || !canSplit) {
       await save(tx, template, { active: false });
       log("warn", "recurring expense paused because a member left", { templateId: id });
-      return 0;
+      return added;
     }
 
     const schedule = parseSchedule(template.rrule);
     let nextRunOn = template.nextRunOn;
-    let created = 0;
-    while (nextRunOn <= today && created < MAX_RUNS_PER_SWEEP) {
-      await ExpenseService.createExpense(
+    while (nextRunOn <= today && added.length < MAX_RUNS_PER_SWEEP) {
+      const expense = await ExpenseService.createExpense(
         {
           householdId: template.householdId,
           payerId: template.payerId,
@@ -243,10 +245,10 @@ export class RecurringService {
         },
         tx
       );
+      added.push(expense);
       nextRunOn = nextOccurrence(schedule, nextRunOn);
-      created++;
     }
     await save(tx, template, { nextRunOn });
-    return created;
+    return added;
   }
 }

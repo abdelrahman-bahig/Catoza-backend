@@ -232,6 +232,7 @@ export class ExpenseService {
     return withShares(db, rows);
   }
 
+  /** `previousIds` is who the expense concerned before, or undefined if nobody's balance changed. */
   static async updateExpense(expenseId: string, actorId: string, data: UpdateExpense, outerTx?: Tx) {
     return inTx(outerTx, async (tx) => {
       const existing = await lockExpense(tx, expenseId, actorId);
@@ -304,9 +305,17 @@ export class ExpenseService {
       });
       await recordChange(tx, "expense", updated);
 
+      const before = currentShares.map(({ userId, shareMinor }) => ({ userId, shareMinor }));
+      const shares = newShares ?? before;
+      const owed = new Map(before.map((s) => [s.userId, s.shareMinor]));
+      const moneyChanged =
+        updated.payerId !== existing.payerId ||
+        updated.amountMinor !== existing.amountMinor ||
+        shares.length !== before.length ||
+        shares.some((s) => owed.get(s.userId) !== s.shareMinor);
       return {
-        ...updated,
-        shares: newShares ?? currentShares.map(({ userId, shareMinor }) => ({ userId, shareMinor })),
+        expense: { ...updated, shares },
+        previousIds: moneyChanged ? [existing.payerId, ...owed.keys()] : undefined,
       };
     });
   }
@@ -314,20 +323,20 @@ export class ExpenseService {
   static async cancelExpense(expenseId: string, actorId: string, outerTx?: Tx, baseVersion?: number) {
     return inTx(outerTx, async (tx) => {
       const existing = await lockExpense(tx, expenseId, actorId);
-      if (existing.status === "cancelled") return existing;
+      if (existing.status === "cancelled") return { expense: existing, changed: false };
       assertVersion(existing, baseVersion);
-      return setStatus(tx, existing, actorId, "cancelled", "cancelled");
+      return { expense: await setStatus(tx, existing, actorId, "cancelled", "cancelled"), changed: true };
     });
   }
 
   static async disputeExpense(expenseId: string, actorId: string, reason?: string) {
     return db.transaction(async (tx) => {
       const existing = await lockExpense(tx, expenseId, actorId);
-      if (existing.status === "disputed") return existing;
+      if (existing.status === "disputed") return { expense: existing, changed: false };
       if (existing.status !== "active") {
         throw ApiError.conflict("Only an active expense can be disputed", "INVALID_STATUS");
       }
-      return setStatus(tx, existing, actorId, "disputed", "disputed", { reason });
+      return { expense: await setStatus(tx, existing, actorId, "disputed", "disputed", { reason }), changed: true };
     });
   }
 
@@ -351,20 +360,23 @@ export class ExpenseService {
           "CANNOT_RESOLVE"
         );
       }
-      return setStatus(tx, existing, actorId, "active", "resolved", { note });
+      return {
+        expense: await setStatus(tx, existing, actorId, "active", "resolved", { note }),
+        disputedBy: dispute?.actorId,
+      };
     });
   }
 
   static async addComment(expenseId: string, authorId: string, body: string) {
     const [visible] = await db
-      .select({ id: expenses.id })
+      .select({ expense: expenses })
       .from(expenses)
       .innerJoin(memberships, visibleTo(authorId, expenses.householdId))
       .where(and(eq(expenses.id, expenseId), isNull(expenses.deletedAt)));
     if (!visible) throw ApiError.notFound("Expense not found");
 
     const [comment] = await db.insert(expenseComments).values({ expenseId, authorId, body }).returning();
-    return comment;
+    return { comment, expense: visible.expense };
   }
 }
 

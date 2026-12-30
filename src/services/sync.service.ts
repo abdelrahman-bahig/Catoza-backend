@@ -62,52 +62,77 @@ const withoutNulls = (payload: Record<string, unknown>) =>
 
 const settlementDecision = z.object({ status: z.enum(["confirmed", "rejected"]) });
 
+/** `announce` sends the notifications for a change. Call it once the change is committed. */
+type Applied = { entity: Entity; announce?: () => void };
+
 /** Applies one operation through the same services and validation as the REST routes. */
-async function apply(tx: Tx, userId: string, op: SyncPushOperation): Promise<Entity> {
+async function apply(tx: Tx, userId: string, op: SyncPushOperation): Promise<Applied> {
   const { householdId, entityId: id, baseVersion, payload } = op;
   switch (`${op.entityType}:${op.op}` as const) {
     case "expense:create": {
       const defaults = { payerId: userId, title: "Untitled Expense" };
       const input = schemas.createExpense.parse({ ...defaults, ...withoutNulls(payload) });
-      return ExpenseService.createExpense({ ...input, id, householdId, createdBy: userId }, tx);
+      const entity = await ExpenseService.createExpense({ ...input, id, householdId, createdBy: userId }, tx);
+      return { entity, announce: () => Notifications.expenseCreated(entity, userId) };
     }
-    case "expense:update":
-      return ExpenseService.updateExpense(id, userId, schemas.updateExpense.parse({ ...payload, baseVersion }), tx);
-    case "expense:delete": // the ledger keeps history, so deleting an expense cancels it
-      return ExpenseService.cancelExpense(id, userId, tx, baseVersion);
+    case "expense:update": {
+      const data = schemas.updateExpense.parse({ ...payload, baseVersion });
+      const { expense, previousIds } = await ExpenseService.updateExpense(id, userId, data, tx);
+      return {
+        entity: expense,
+        announce: previousIds && (() => Notifications.expenseChanged(expense, userId, previousIds)),
+      };
+    }
+    case "expense:delete": {
+      // the ledger keeps history, so deleting an expense cancels it
+      const { expense, changed } = await ExpenseService.cancelExpense(id, userId, tx, baseVersion);
+      return { entity: expense, announce: changed ? () => Notifications.expenseCancelled(expense, userId) : undefined };
+    }
 
     case "settlement:create": {
       const input = schemas.createSettlement.parse(withoutNulls(payload));
-      return SettlementService.createSettlement({ ...input, id, householdId, createdBy: userId }, tx);
+      const entity = await SettlementService.createSettlement({ ...input, id, householdId, createdBy: userId }, tx);
+      return { entity, announce: () => Notifications.settlement(entity, userId) };
     }
-    case "settlement:update": {
-      const { status } = settlementDecision.parse(payload);
-      return status === "confirmed"
-        ? SettlementService.confirmSettlement(id, userId, tx)
-        : SettlementService.rejectSettlement(id, userId, tx);
+    case "settlement:update":
+    case "settlement:delete": {
+      const status = op.op === "delete" ? "rejected" : settlementDecision.parse(payload).status;
+      const { settlement, changed } =
+        status === "confirmed"
+          ? await SettlementService.confirmSettlement(id, userId, tx)
+          : await SettlementService.rejectSettlement(id, userId, tx);
+      return { entity: settlement, announce: changed ? () => Notifications.settlement(settlement, userId) : undefined };
     }
-    case "settlement:delete":
-      return SettlementService.rejectSettlement(id, userId, tx);
 
     case "note:create": {
       const input = schemas.createNote.parse(withoutNulls(payload));
-      return HouseholdLifeService.createNote({ ...input, id, householdId, authorId: userId }, tx);
+      const entity = await HouseholdLifeService.createNote({ ...input, id, householdId, authorId: userId }, tx);
+      return { entity, announce: () => Notifications.noteReceived(entity, userId) };
     }
     case "note:update":
-      return HouseholdLifeService.updateNote(id, userId, schemas.updateNote.parse({ ...payload, baseVersion }), tx);
+      return {
+        entity: await HouseholdLifeService.updateNote(
+          id,
+          userId,
+          schemas.updateNote.parse({ ...payload, baseVersion }),
+          tx
+        ),
+      };
     case "note:delete":
-      return HouseholdLifeService.deleteNote(id, userId, tx, baseVersion);
+      return { entity: await HouseholdLifeService.deleteNote(id, userId, tx, baseVersion) };
 
     case "shopping_item:create": {
       const input = schemas.createShoppingItem.parse(withoutNulls(payload));
-      return HouseholdLifeService.addShoppingItem({ ...input, id, householdId, addedBy: userId }, tx);
+      return {
+        entity: await HouseholdLifeService.addShoppingItem({ ...input, id, householdId, addedBy: userId }, tx),
+      };
     }
     case "shopping_item:update": {
       const data = schemas.updateShoppingItem.parse({ ...payload, baseVersion });
-      return HouseholdLifeService.updateShoppingItem(id, userId, data, tx);
+      return { entity: await HouseholdLifeService.updateShoppingItem(id, userId, data, tx) };
     }
     case "shopping_item:delete":
-      return HouseholdLifeService.deleteShoppingItem(id, userId, tx);
+      return { entity: await HouseholdLifeService.deleteShoppingItem(id, userId, tx) };
   }
 }
 
@@ -240,13 +265,15 @@ export class SyncService {
       }
       try {
         const { operationId: _id, ...request } = op;
+        let announce: Applied["announce"]; // stays unset for a repeat, which was announced the first time
         const { replayed, result } = await runOnce(userId, operationId, request, async (tx) => {
-          const entity = await apply(tx, userId, op);
+          const { entity, ...applied } = await apply(tx, userId, op);
           // Access was checked against the entity's real household; the operation must name the same one.
           if (entity.householdId !== op.householdId) throw ApiError.notFound();
+          announce = applied.announce;
           return entity;
         });
-        if (!replayed) this.notify(op, result, userId);
+        announce?.();
         results.push({
           operationId,
           status: replayed ? "duplicate" : "applied",
@@ -258,17 +285,6 @@ export class SyncService {
       }
     }
     return results;
-  }
-
-  private static notify(op: SyncPushOperation, entity: unknown, userId: string) {
-    const kind = `${op.entityType}:${op.op}`;
-    if (kind === "expense:create") {
-      Notifications.expenseCreated(entity as Parameters<typeof Notifications.expenseCreated>[0], userId);
-    } else if (kind === "note:create") {
-      Notifications.noteReceived(entity as Parameters<typeof Notifications.noteReceived>[0], userId);
-    } else if (op.entityType === "settlement") {
-      Notifications.settlement(entity as Parameters<typeof Notifications.settlement>[0], userId);
-    }
   }
 
   private static failure(op: SyncPushOperation, err: unknown): SyncOpResult {
