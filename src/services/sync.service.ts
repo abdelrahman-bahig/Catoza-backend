@@ -164,6 +164,7 @@ const loaders: Record<
         avatarUrl: users.avatarUrl,
         instapayLink: users.instapayLink,
         instapayUsername: users.instapayUsername,
+        vodafoneNumber: users.vodafoneNumber,
       })
       .from(memberships)
       .innerJoin(users, eq(memberships.userId, users.id))

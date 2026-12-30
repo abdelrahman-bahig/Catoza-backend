@@ -15,6 +15,7 @@ export class BalanceService {
           avatarUrl: users.avatarUrl,
           instapayLink: users.instapayLink,
           instapayUsername: users.instapayUsername,
+          vodafoneNumber: users.vodafoneNumber,
           status: memberships.status,
         })
         .from(memberships)
@@ -71,6 +72,7 @@ export class BalanceService {
           amountMinor: s.amountMinor,
           toInstapayLink: to?.instapayLink ?? null,
           toInstapayUsername: to?.instapayUsername ?? null,
+          toVodafoneNumber: to?.vodafoneNumber ?? null,
         };
       }),
     };

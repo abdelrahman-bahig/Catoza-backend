@@ -39,6 +39,14 @@ settlementRouter.get(
   )
 );
 
+settlementRouter.patch(
+  "/settlements/:id",
+  validate({ body: schemas.updateSettlement }),
+  handle(async (req, res) =>
+    res.json(await SettlementService.setMethod(req.params.id as string, req.user!.id, req.body.method))
+  )
+);
+
 settlementRouter.post(
   "/settlements/:id/confirm",
   handle(async (req, res) => {

@@ -25,6 +25,7 @@ const profileColumns = {
   avatarUrl: users.avatarUrl,
   instapayLink: users.instapayLink,
   instapayUsername: users.instapayUsername,
+  vodafoneNumber: users.vodafoneNumber,
   createdAt: users.createdAt,
 };
 
@@ -40,6 +41,7 @@ export class AuthService {
     avatarUrl?: string;
     instapayLink?: string;
     instapayUsername?: string;
+    vodafoneNumber?: string;
     deviceName?: string;
   }) {
     const { password, deviceName, ...profile } = data;
@@ -190,6 +192,7 @@ export class AuthService {
       avatarUrl?: string;
       instapayLink?: string;
       instapayUsername?: string;
+      vodafoneNumber?: string;
     }
   ) {
     const [updated] = await db

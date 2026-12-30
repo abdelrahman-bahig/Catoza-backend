@@ -27,6 +27,7 @@ export const users = pgTable("users", {
   avatarUrl: text("avatar_url"),
   instapayLink: text("instapay_link"),
   instapayUsername: text("instapay_username"),
+  vodafoneNumber: text("vodafone_number"),
   createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
 });
@@ -79,6 +80,12 @@ export const households = pgTable("households", {
   name: text("name").notNull(),
   currency: text("currency").notNull().default("EGP"),
   timezone: text("timezone").notNull().default("Africa/Cairo"),
+  // Shared with everyone in the flat.
+  address: text("address"),
+  wifiName: text("wifi_name"),
+  wifiPassword: text("wifi_password"),
+  doormanName: text("doorman_name"),
+  doormanPhone: text("doorman_phone"),
   inviteCodeHash: text("invite_code_hash"),
   inviteCodeExpiresAt: timestamp("invite_code_expires_at", { withTimezone: true }),
   createdBy: uuid("created_by")
@@ -230,6 +237,7 @@ export const settlements = pgTable("settlements", {
   amountMinor: bigint("amount_minor", { mode: "bigint" }).notNull(),
   currency: text("currency").notNull().default("EGP"),
   status: text("status").notNull().default("pending"), // 'pending' | 'confirmed' | 'rejected'
+  method: text("method"), // how it was paid, when known
   createdBy: uuid("created_by")
     .notNull()
     .references(() => users.id),

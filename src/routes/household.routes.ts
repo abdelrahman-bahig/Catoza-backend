@@ -44,6 +44,13 @@ householdRouter.get(
   handle(async (req, res) => res.json(await HouseholdService.listMembers(req.params.id as string)))
 );
 
+householdRouter.patch(
+  "/:id",
+  requireHouseholdMember("id"),
+  validate({ body: schemas.updateHousehold }),
+  handle(async (req, res) => res.json(await HouseholdService.updateHousehold(req.params.id as string, req.body)))
+);
+
 householdRouter.post(
   "/:id/invite-code",
   requireHouseholdMember("id"),
