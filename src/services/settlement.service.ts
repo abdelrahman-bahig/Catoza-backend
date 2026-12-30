@@ -3,6 +3,7 @@ import { alias } from "drizzle-orm/pg-core";
 import { db, inTx, settlements, Tx, users } from "../db/index.js";
 import { ApiError } from "../errors.js";
 import { assertMembers, recordChange, resolveCurrency } from "../lib/access.js";
+import { settlementVisibleTo } from "../lib/privacy.js";
 import { Page } from "../schemas.js";
 
 /** Moves a pending settlement to its final status. Repeating the same decision changes nothing, and `changed` says so. */
@@ -120,7 +121,7 @@ export class SettlementService {
     return decide(settlementId, actorId, "rejected", tx);
   }
 
-  static async listSettlements(householdId: string, page: Page) {
+  static async listSettlements(householdId: string, viewerId: string, page: Page) {
     const recipient = alias(users, "recipient");
     return db
       .select({
@@ -141,7 +142,7 @@ export class SettlementService {
       .from(settlements)
       .innerJoin(users, eq(settlements.fromUser, users.id))
       .innerJoin(recipient, eq(settlements.toUser, recipient.id))
-      .where(eq(settlements.householdId, householdId))
+      .where(and(eq(settlements.householdId, householdId), settlementVisibleTo(viewerId)))
       .orderBy(desc(settlements.createdAt), desc(settlements.id))
       .limit(page.limit)
       .offset(page.offset);

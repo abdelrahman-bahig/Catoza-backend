@@ -15,6 +15,7 @@ import { calculateShares, CalculatedShare, ParticipantShareInput, SplitMethod } 
 import { ApiError } from "../errors.js";
 import { assertMembers, assertVersion, recordChange, resolveCurrency, roleIn, visibleTo } from "../lib/access.js";
 import { toJson } from "../lib/json.js";
+import { assertMayChangeSplit, presentEventDiff, presentExpense } from "../lib/privacy.js";
 import { CreateExpense, ListExpenses, UpdateExpense } from "../schemas.js";
 
 type Expense = typeof expenses.$inferSelect;
@@ -122,7 +123,7 @@ export class ExpenseService {
             )
           );
         if (!existing) throw ApiError.conflict("This id is already in use", "ID_TAKEN");
-        return (await withShares(tx, [existing]))[0];
+        return (await withShares(tx, [existing], input.createdBy))[0];
       }
 
       await tx
@@ -140,7 +141,7 @@ export class ExpenseService {
         }),
       });
       await recordChange(tx, "expense", expense);
-      return { ...expense, shares };
+      return presentExpense({ ...expense, shares }, input.createdBy);
     });
   }
 
@@ -192,10 +193,14 @@ export class ExpenseService {
         .orderBy(asc(expenseComments.createdAt)),
     ]);
 
-    return { ...row.expense, shares, events, comments };
+    return {
+      ...presentExpense({ ...row.expense, shares }, actorId),
+      events: events.map((e) => ({ ...e, diffJson: presentEventDiff(row.expense, e.diffJson, actorId) })),
+      comments,
+    };
   }
 
-  static async listExpenses(householdId: string, filters: ListExpenses) {
+  static async listExpenses(householdId: string, viewerId: string, filters: ListExpenses) {
     const rows = await db
       .select({
         id: expenses.id,
@@ -210,6 +215,7 @@ export class ExpenseService {
         receiptUrl: expenses.receiptUrl,
         version: expenses.version,
         createdAt: expenses.createdAt,
+        createdBy: expenses.createdBy,
         payerId: expenses.payerId,
         payerName: users.displayName,
       })
@@ -229,7 +235,7 @@ export class ExpenseService {
       .orderBy(desc(expenses.expenseDate), desc(expenses.id))
       .limit(filters.limit)
       .offset(filters.offset);
-    return withShares(db, rows);
+    return withShares(db, rows, viewerId);
   }
 
   /** `previousIds` is who the expense concerned before, or undefined if nobody's balance changed. */
@@ -240,6 +246,7 @@ export class ExpenseService {
       if (existing.status === "cancelled") {
         throw ApiError.conflict("A cancelled expense cannot be edited", "EXPENSE_CANCELLED");
       }
+      assertMayChangeSplit(existing, data, actorId);
 
       const currentShares = await tx
         .select()
@@ -271,7 +278,12 @@ export class ExpenseService {
         .returning();
 
       let newShares: CalculatedShare[] | undefined;
-      if (participants || data.amountMinor !== undefined || data.splitMethod !== undefined) {
+      // Compared with the old values, because clients may send the whole form when only the title changed.
+      if (
+        participants ||
+        updated.amountMinor !== existing.amountMinor ||
+        updated.splitMethod !== existing.splitMethod
+      ) {
         const method = updated.splitMethod as SplitMethod;
         if (!participants && method !== "equal" && (method === "exact" || method !== existing.splitMethod)) {
           throw ApiError.badRequest(
@@ -314,7 +326,7 @@ export class ExpenseService {
         shares.length !== before.length ||
         shares.some((s) => owed.get(s.userId) !== s.shareMinor);
       return {
-        expense: { ...updated, shares },
+        expense: presentExpense({ ...updated, shares }, actorId),
         previousIds: moneyChanged ? [existing.payerId, ...owed.keys()] : undefined,
       };
     });
@@ -380,8 +392,12 @@ export class ExpenseService {
   }
 }
 
-/** Adds each expense's shares with a single extra query. */
-export async function withShares<T extends { id: string }>(ex: Executor, rows: T[]) {
+/** Adds the shares the viewer may see to each expense, with a single extra query. */
+export async function withShares<T extends { id: string; payerId: string; createdBy: string }>(
+  ex: Executor,
+  rows: T[],
+  viewerId: string
+) {
   if (rows.length === 0) return [];
   const shares = await ex
     .select({
@@ -393,5 +409,5 @@ export async function withShares<T extends { id: string }>(ex: Executor, rows: T
     .where(inArray(expenseShares.expenseId, rows.map((r) => r.id)));
   const byExpense = new Map<string, CalculatedShare[]>(rows.map((r) => [r.id, []]));
   for (const { expenseId, ...share } of shares) byExpense.get(expenseId)!.push(share);
-  return rows.map((r) => ({ ...r, shares: byExpense.get(r.id)! }));
+  return rows.map((r) => presentExpense({ ...r, shares: byExpense.get(r.id)! }, viewerId));
 }

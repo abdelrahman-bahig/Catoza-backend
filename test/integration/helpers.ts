@@ -97,10 +97,12 @@ export async function newExpense(h: Household, extra: Record<string, unknown> = 
 
 export const query = async (text: string, params: unknown[] = []) => (await pool.query(text, params)).rows;
 
-/** Net balance per user, as strings. */
+/** Net balance per user, as strings. Each person can only read their own. */
 export async function netBalances(h: Household): Promise<Record<string, string>> {
-  const { body } = await api("GET", `/households/${h.id}/balances`, h.alice.token);
-  return Object.fromEntries(body.balances.map((b: any) => [b.userId, b.netBalanceMinor]));
+  const own = await Promise.all(
+    [h.alice, h.bob].map(async (u) => (await api("GET", `/households/${h.id}/balances`, u.token)).body.balances)
+  );
+  return Object.fromEntries(own.flat().map((b: any) => [b.userId, b.netBalanceMinor]));
 }
 
 export const PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";

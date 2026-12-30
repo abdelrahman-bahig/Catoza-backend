@@ -81,10 +81,10 @@ The schema defines 24 tables in `src/db/schema.ts`:
 | | `POST` | `/expenses/:id/resolve` | End a dispute |
 | | `GET` | `/expenses/:id/receipt` | Fresh link to the receipt |
 | | `POST` | `/expenses/:id/comments` | Add comment to expense |
-| **Balances** | `GET` | `/households/:id/balances` | Live member balances & totals |
-| | `GET` | `/households/:id/balances/suggestions` | Settle-up min-transfer suggestions |
+| **Balances** | `GET` | `/households/:id/balances` | Your own balance and transfers |
+| | `GET` | `/households/:id/balances/suggestions` | Your settle-up suggestions |
 | **Settlements**| `POST` | `/households/:id/settlements`| Record settlement payment (pending) |
-| | `GET` | `/households/:id/settlements`| List settlements |
+| | `GET` | `/households/:id/settlements`| List settlements you are part of |
 | | `POST` | `/settlements/:id/confirm` | Confirm receipt (recipient only) |
 | | `POST` | `/settlements/:id/reject` | Reject settlement |
 | **Household Life** | `GET/POST` | `/households/:id/notes` | Notes (private notes filtered server-side) |

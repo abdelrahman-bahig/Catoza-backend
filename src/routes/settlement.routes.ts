@@ -33,6 +33,7 @@ settlementRouter.get(
     res.json(
       await SettlementService.listSettlements(
         req.params.householdId as string,
+        req.user!.id,
         req.query as unknown as schemas.Page
       )
     )

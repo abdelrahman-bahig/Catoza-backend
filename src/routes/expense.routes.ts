@@ -39,6 +39,7 @@ expenseRouter.get(
     res.json(
       await ExpenseService.listExpenses(
         req.params.householdId as string,
+        req.user!.id,
         req.query as unknown as schemas.ListExpenses
       )
     )

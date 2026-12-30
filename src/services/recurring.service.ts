@@ -17,6 +17,7 @@ import { ApiError } from "../errors.js";
 import { assertMembers, assertVersion, recordChange, resolveCurrency, visibleTo } from "../lib/access.js";
 import { toJson } from "../lib/json.js";
 import { errorFields, log } from "../lib/log.js";
+import { assertMayChangeSplit, seesSplit, visibleShares } from "../lib/privacy.js";
 import * as schemas from "../schemas.js";
 import { ExpenseService } from "./expense.service.js";
 import { Notifications } from "./notification.service.js";
@@ -67,12 +68,18 @@ async function save(tx: Tx, template: Template, changes: Partial<Template>, op: 
   return updated;
 }
 
-export function presentRecurring({ participantsJson, deletedAt: _deleted, ...rest }: Template) {
-  return { ...rest, participants: participantsJson };
+/** Follows the same rule as expenses. Templates don't record who added them, so only the payer sees the split. */
+export function presentRecurring({ participantsJson, deletedAt: _deleted, ...rest }: Template, viewerId: string) {
+  const participants = (participantsJson as ParticipantShareInput[] | null) ?? [];
+  return {
+    ...rest,
+    participants: visibleShares(rest, participants, viewerId),
+    splitHidden: !seesSplit(rest, viewerId),
+  };
 }
 
 export class RecurringService {
-  static async create(input: z.output<typeof schemas.createRecurring> & { householdId: string }) {
+  static async create(input: z.output<typeof schemas.createRecurring> & { householdId: string }, actorId: string) {
     calculateShares(input.amountMinor, input.splitMethod, input.participants); // rejects a bad split now
     return db.transaction(async (tx) => {
       const currency = await resolveCurrency(tx, input.householdId, input.currency);
@@ -91,24 +98,25 @@ export class RecurringService {
         })
         .returning();
       await recordChange(tx, "recurring_template", template);
-      return presentRecurring(template);
+      return presentRecurring(template, actorId);
     });
   }
 
-  static async list(householdId: string) {
+  static async list(householdId: string, viewerId: string) {
     const rows = await db
       .select()
       .from(recurringTemplates)
       .where(and(eq(recurringTemplates.householdId, householdId), isNull(recurringTemplates.deletedAt)))
       .orderBy(asc(recurringTemplates.nextRunOn), recurringTemplates.id);
-    return rows.map(presentRecurring);
+    return rows.map((r) => presentRecurring(r, viewerId));
   }
 
   static async update(id: string, actorId: string, data: z.output<typeof schemas.updateRecurring>) {
     return db.transaction(async (tx) => {
       const existing = await lockTemplate(tx, id, actorId);
       const { baseVersion, startsOn, rrule, participants, ...fields } = data;
-      assertVersion(existing, baseVersion);
+      assertVersion(presentRecurring(existing, actorId), baseVersion);
+      assertMayChangeSplit(existing, data, actorId);
 
       const newParticipants = participants ?? (existing.participantsJson as ParticipantShareInput[]);
       calculateShares(
@@ -140,7 +148,7 @@ export class RecurringService {
           participantsJson: participants && toJson(participants),
         }).filter(([, value]) => value !== undefined)
       );
-      return presentRecurring(await save(tx, existing, changes));
+      return presentRecurring(await save(tx, existing, changes), actorId);
     });
   }
 

@@ -41,6 +41,8 @@ Each household has one currency. `currency` is optional on expenses, settlements
 Within any household, the sum of all members' net balances is strictly zero:
 $$\sum_{u \in \text{Members}} \text{Balance}(u) = 0$$
 
+Each person can only read their own balance, so clients can't check this themselves.
+
 ### 1.3 Timestamps & Identifiers
 - **Timestamps:** ISO-8601 strings in UTC (e.g., `2026-10-29T21:00:00.000Z`).
 - **IDs:** Canonical UUID v4 strings (e.g., `f47ac10b-58cc-4372-a567-0e02b2c3d479`).
@@ -494,6 +496,15 @@ Updates a member's role or status.
 
 ## 7. Expenses & Ledger
 
+### Who sees what
+Everyone in the household sees every expense and its total. What people owe is private:
+- The payer, and whoever entered the expense, see every share.
+- Everyone else gets only their own entry in `shares`, or an empty array if they are not part of it.
+- `splitHidden` is `true` when `shares` is incomplete. Don't add those shares up, and don't send them back as `participants`.
+- Only people who see the whole split can change `payerId`, `splitMethod` or `participants`. Others get `403 SPLIT_HIDDEN`, but can still edit the other fields.
+
+The same applies to `events` and to sync. Clients that cached shares, balances or settlements from an earlier version should clear them and load a new snapshot.
+
 ### Split Methods
 When creating an expense, four split methods are supported:
 1. `"equal"`: Divides `amountMinor` equally across all participants. Any rounding remainder is distributed 1-minor-unit each to participants ordered by their `userId`.
@@ -562,7 +573,7 @@ Lists expenses with filtering and pagination.
   - `status` (optional `"active"` | `"cancelled"` | `"disputed"`): Defaults to all.
   - `from` / `to` (optional date or timestamp): `from` is inclusive, `to` is exclusive.
   - `limit` (optional, default `50`, maximum `200`) and `offset`.
-- **Response `200 OK`:** Array of expense objects including participants and calculated shares.
+- **Response `200 OK`:** Array of expense objects with the `shares` the caller may see.
 
 ---
 
@@ -647,7 +658,7 @@ Appends a discussion message to an expense.
 ## 8. Balances & Settlement Suggestions
 
 ### `GET /api/v1/households/:householdId/balances`
-Calculates real-time net balances for all household members from active expenses and confirmed settlements.
+Calculates the caller's own net balance from active expenses and confirmed settlements. `balances` holds only the caller, and `suggestions` only the transfers they would send or receive.
 
 - **Auth Required:** Bearer Token (Household Member)
 - **Response `200 OK`:**
@@ -683,7 +694,7 @@ Calculates real-time net balances for all household members from active expenses
 ---
 
 ### `GET /api/v1/households/:householdId/balances/suggestions`
-Returns only the greedy minimum-transfer settlement suggestions for settling debts within the household.
+Returns only `suggestions`: the caller's part of the greedy minimum-transfer plan for settling the household's debts.
 
 - **Auth Required:** Bearer Token (Household Member)
 - **Response `200 OK`:** Array in the same format as `suggestions` above.
@@ -720,7 +731,7 @@ Initiates a settlement payment.
 ---
 
 ### `GET /api/v1/households/:householdId/settlements`
-Lists all settlements for the household.
+Lists the settlements the caller sent, received or recorded. Sync returns the same ones.
 
 - **Auth Required:** Bearer Token (Household Member)
 - **Response `200 OK`:** Array of settlement objects.
@@ -925,7 +936,7 @@ Creates an expense automatically on a schedule. The daily job adds each one on i
 - If the payer leaves, or anyone in a percentage or exact split does, the template is paused (`active: false`).
 
 #### `GET /api/v1/households/:householdId/recurring`
-Lists templates, soonest first.
+Lists templates, soonest first. Only the payer sees every entry in `participants`; others see their own, with `splitHidden: true`, and can't change the payer or split (`403 SPLIT_HIDDEN`).
 
 #### `PATCH /api/v1/recurring/:id`
 Edits a template. `{ "active": false }` pauses it; resuming skips the dates missed while paused.
